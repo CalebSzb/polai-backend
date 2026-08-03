@@ -1,101 +1,101 @@
-require('dotenv').config();[cite: 10]
-const express = require('express');[cite: 10]
-const cors = require('cors');[cite: 10]
-const axios = require('axios');[cite: 10]
-const cheerio = require('cheerio');[cite: 10]
-const fs = require('fs');[cite: 10]
-const path = require('path');[cite: 10]
-const { Mistral } = require('@mistralai/mistralai');[cite: 10]
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const axios = require('axios');
+const cheerio = require('cheerio');
+const fs = require('fs');
+const path = require('path');
+const { Mistral } = require('@mistralai/mistralai');
 
-const app = express();[cite: 10]
-const PORT = process.env.PORT || 3000;[cite: 7, 10]
+const app = express();
+const PORT = process.env.PORT || 3000;
 
-app.use(cors());[cite: 10]
-app.use(express.json());[cite: 10]
+app.use(cors());
+app.use(express.json());
 
-const mistral = new Mistral({ apiKey: process.env.MISTRAL_API_KEY });[cite: 7, 10]
-const CACHE_FILE = path.join(__dirname, 'cache.json');[cite: 10]
+const mistral = new Mistral({ apiKey: process.env.MISTRAL_API_KEY });
+const CACHE_FILE = path.join(__dirname, 'cache.json');
 
-// --- Cache Helpers ---[cite: 10]
-function loadCache() {[cite: 10]
-  if (fs.existsSync(CACHE_FILE)) {[cite: 10]
-    try {[cite: 10]
-      return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));[cite: 10]
-    } catch (err) {[cite: 10]
-      console.error('Failed to parse cache.json:', err.message);[cite: 10]
-      return {};[cite: 10]
+// --- Cache Helpers ---
+function loadCache() {
+  if (fs.existsSync(CACHE_FILE)) {
+    try {
+      return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+    } catch (err) {
+      console.error('Failed to parse cache.json:', err.message);
+      return {};
     }
   }
-  return {};[cite: 10]
+  return {};
 }
 
-function saveToCache(key, data) {[cite: 10]
-  const cache = loadCache();[cite: 10]
-  cache[key] = data;[cite: 10]
-  try {[cite: 10]
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache, null, 2), 'utf8');[cite: 10]
-    console.log(` Saved analysis to cache for key: ${key}`);[cite: 10]
-  } catch (err) {[cite: 10]
-    console.error('Failed to write to cache.json:', err.message);[cite: 10]
+function saveToCache(key, data) {
+  const cache = loadCache();
+  cache[key] = data;
+  try {
+    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache, null, 2), 'utf8');
+    console.log(` Saved analysis to cache for key: ${key}`);
+  } catch (err) {
+    console.error('Failed to write to cache.json:', err.message);
   }
 }
 
-function normalizeUrlKey(url) {[cite: 10]
-  return url[cite: 10]
-    .toLowerCase()[cite: 10]
-    .replace(/^https?:\/\//, '')[cite: 10]
-    .replace(/^www\./, '')[cite: 10]
-    .replace(/\/$/, '');[cite: 10]
+function normalizeUrlKey(url) {
+  return url
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .replace(/\/$/, '');
 }
 
-// --- Dynamic Scoring Engine ---[cite: 10]
-function calculatePersonalizedScore(facts, preferences) {[cite: 10]
-  let score = 100;[cite: 10]
-  const violations = [];[cite: 10]
+// --- Dynamic Scoring Engine ---
+function calculatePersonalizedScore(facts, preferences) {
+  let score = 100;
+  const violations = [];
 
-  if (preferences.blockDataSharing && facts.sellsOrSharesData) {[cite: 10]
-    score -= 20;[cite: 10]
-    violations.push("Shares or sells personal data with 3rd-party advertisers/brokers.");[cite: 10]
+  if (preferences.blockDataSharing && facts.sellsOrSharesData) {
+    score -= 20;
+    violations.push("Shares or sells personal data with 3rd-party advertisers/brokers.");
   }
 
-  if (preferences.blockLocationTracking && facts.tracksLocation) {[cite: 10]
-    score -= 15;[cite: 10]
-    violations.push("Collects location data (precise GPS, IP address, or background).");[cite: 10]
+  if (preferences.blockLocationTracking && facts.tracksLocation) {
+    score -= 15;
+    violations.push("Collects location data (precise GPS, IP address, or background).");
   }
 
-  if (preferences.blockAiTraining && facts.usesDataForAiTraining) {[cite: 10]
-    score -= 15;[cite: 10]
-    violations.push("Uses user content to train AI or machine learning models.");[cite: 10]
+  if (preferences.blockAiTraining && facts.usesDataForAiTraining) {
+    score -= 15;
+    violations.push("Uses user content to train AI or machine learning models.");
   }
 
-  if (preferences.blockClipboardAccess && facts.readsClipboard) {[cite: 10]
-    score -= 10;[cite: 10]
-    violations.push("Accesses device clipboard or sensitive system sensors.");[cite: 10]
+  if (preferences.blockClipboardAccess && facts.readsClipboard) {
+    score -= 10;
+    violations.push("Accesses device clipboard or sensitive system sensors.");
   }
 
-  if (preferences.blockBiometrics && facts.collectsBiometrics) {[cite: 10]
-    score -= 15;[cite: 10]
-    violations.push("Collects biometric or face/voice recognition data.");[cite: 10]
+  if (preferences.blockBiometrics && facts.collectsBiometrics) {
+    score -= 15;
+    violations.push("Collects biometric or face/voice recognition data.");
   }
 
-  if (preferences.blockAdIdentifiers && facts.usesAdIdentifiers) {[cite: 10]
-    score -= 10;[cite: 10]
-    violations.push("Tracks cross-app behavior using Device/Ad Identifiers (IDFA/AAID).");[cite: 10]
+  if (preferences.blockAdIdentifiers && facts.usesAdIdentifiers) {
+    score -= 10;
+    violations.push("Tracks cross-app behavior using Device/Ad Identifiers (IDFA/AAID).");
   }
 
-  if (preferences.blockContactSync && facts.syncsContacts) {[cite: 10]
-    score -= 10;[cite: 10]
-    violations.push("Scans or syncs phone contacts and social graph.");[cite: 10]
+  if (preferences.blockContactSync && facts.syncsContacts) {
+    score -= 10;
+    violations.push("Scans or syncs phone contacts and social graph.");
   }
 
-  if (preferences.blockIndefiniteRetention && facts.retainsDataIndefinitely) {[cite: 10]
-    score -= 15;[cite: 10]
-    violations.push("Retains user data indefinitely even after account deletion.");[cite: 10]
+  if (preferences.blockIndefiniteRetention && facts.retainsDataIndefinitely) {
+    score -= 15;
+    violations.push("Retains user data indefinitely even after account deletion.");
   }
 
-  return {[cite: 10]
-    finalScore: Math.max(0, score),[cite: 10]
-    violations[cite: 10]
+  return {
+    finalScore: Math.max(0, score),
+    violations
   };
 }
 
@@ -143,22 +143,22 @@ async function searchPlayStore(q) {
 
 async function searchITunes(q) {
   const response = await axios.get(
-    `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=software&limit=5`[cite: 10]
+    `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=software&limit=5`
   );
 
-  return response.data.results.map(item => ({[cite: 10]
-    id: item.trackId,[cite: 10]
-    name: item.trackName,[cite: 10]
-    developer: item.artistName,[cite: 10]
-    icon: item.artworkUrl60 || item.artworkUrl100,[cite: 10]
-    privacyUrl: item.privacyPolicyUrl || item.sellerUrl || item.trackViewUrl[cite: 10]
+  return response.data.results.map(item => ({
+    id: item.trackId,
+    name: item.trackName,
+    developer: item.artistName,
+    icon: item.artworkUrl60 || item.artworkUrl100,
+    privacyUrl: item.privacyPolicyUrl || item.sellerUrl || item.trackViewUrl
   }));
 }
 
 // --- App Store Autocomplete Endpoint with Fallback ---
-app.get('/api/search', async (req, res) => {[cite: 10]
-  const { q } = req.query;[cite: 10]
-  if (!q || q.trim().length < 2) return res.json([]);[cite: 10]
+app.get('/api/search', async (req, res) => {
+  const { q } = req.query;
+  if (!q || q.trim().length < 2) return res.json([]);
 
   // 1. Try Play Store Search first
   try {
@@ -174,61 +174,61 @@ app.get('/api/search', async (req, res) => {[cite: 10]
     const iTunesResults = await searchITunes(q);
     return res.json(iTunesResults);
   } catch (iTunesErr) {
-    console.error('iTunes Search API Error:', iTunesErr.message);[cite: 10]
+    console.error('iTunes Search API Error:', iTunesErr.message);
     return res.status(500).json({ error: 'Search failed on both Play Store and iTunes.' });
   }
 });
 
-// --- Health Check ---[cite: 10]
-app.get('/api/health', (req, res) => {[cite: 10]
-  res.json({ status: 'ok', message: 'PolAI Backend is up and running!' });[cite: 10]
+// --- Health Check ---
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', message: 'PolAI Backend is up and running!' });
 });
 
-// --- Privacy Policy Analysis Endpoint ---[cite: 10]
-app.post('/api/analyze', async (req, res) => {[cite: 10]
-  const { url, preferences } = req.body;[cite: 10]
+// --- Privacy Policy Analysis Endpoint ---
+app.post('/api/analyze', async (req, res) => {
+  const { url, preferences } = req.body;
 
-  if (!url) {[cite: 10]
-    return res.status(400).json({ error: 'Please provide a valid URL or select an app.' });[cite: 10]
+  if (!url) {
+    return res.status(400).json({ error: 'Please provide a valid URL or select an app.' });
   }
 
-  const userPrefs = preferences || {};[cite: 10]
-  const normalizedKey = normalizeUrlKey(url);[cite: 10]
-  const cache = loadCache();[cite: 10]
+  const userPrefs = preferences || {};
+  const normalizedKey = normalizeUrlKey(url);
+  const cache = loadCache();
 
-  let parsedData = null;[cite: 10]
+  let parsedData = null;
 
-  // 1. Check for Cache Hit[cite: 10]
-  const matchingCacheKey = Object.keys(cache).find(k =>[cite: 10]
-    normalizedKey.includes(k) || k.includes(normalizedKey)[cite: 10]
+  // 1. Check for Cache Hit
+  const matchingCacheKey = Object.keys(cache).find(k =>
+    normalizedKey.includes(k) || k.includes(normalizedKey)
   );
 
-  if (matchingCacheKey) {[cite: 10]
-    console.log(` [CACHE HIT] Returning stored audit for: ${matchingCacheKey}`);[cite: 10]
-    parsedData = cache[matchingCacheKey];[cite: 10]
-  } else {[cite: 10]
-    // 2. Cache Miss -> Run Scraper & Mistral Pipeline[cite: 10]
-    try {[cite: 10]
-      console.log(` [CACHE MISS] Scraping URL: ${url}`);[cite: 10]
-      const pageResponse = await axios.get(url, {[cite: 10]
-        headers: {[cite: 10]
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'[cite: 10]
+  if (matchingCacheKey) {
+    console.log(` [CACHE HIT] Returning stored audit for: ${matchingCacheKey}`);
+    parsedData = cache[matchingCacheKey];
+  } else {
+    // 2. Cache Miss -> Run Scraper & Mistral Pipeline
+    try {
+      console.log(` [CACHE MISS] Scraping URL: ${url}`);
+      const pageResponse = await axios.get(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         },
-        timeout: 10000[cite: 10]
+        timeout: 10000
       });
 
-      const $ = cheerio.load(pageResponse.data);[cite: 10]
-      $('script, style, nav, footer, header, iframe').remove();[cite: 10]
-      const cleanText = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 14000);[cite: 10]
+      const $ = cheerio.load(pageResponse.data);
+      $('script, style, nav, footer, header, iframe').remove();
+      const cleanText = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 14000);
 
-      if (cleanText.length < 200) {[cite: 10]
-        return res.status(400).json({[cite: 10]
-          error: 'Unable to extract text from this page. Ensure the link points directly to legal text.'[cite: 10]
+      if (cleanText.length < 200) {
+        return res.status(400).json({
+          error: 'Unable to extract text from this page. Ensure the link points directly to legal text.'
         });
       }
 
-      console.log(` Sending ${cleanText.length} characters to Mistral AI...`);[cite: 10]
-      const prompt = `[cite: 10]
+      console.log(` Sending ${cleanText.length} characters to Mistral AI...`);
+      const prompt = `
 You are an objective legal data extractor. Analyze the following privacy policy and extract factual boolean flags.
 Return ONLY a JSON object with no markdown formatting:
 
@@ -252,35 +252,35 @@ Return ONLY a JSON object with no markdown formatting:
 
 TEXT:
 ${cleanText}
-`;[cite: 10]
+`;
 
-      const chatResponse = await mistral.chat.complete({[cite: 10]
-        model: 'mistral-small-latest',[cite: 10]
-        messages: [{ role: 'user', content: prompt }],[cite: 10]
-        responseFormat: { type: 'json_object' }[cite: 10]
+      const chatResponse = await mistral.chat.complete({
+        model: 'mistral-small-latest',
+        messages: [{ role: 'user', content: prompt }],
+        responseFormat: { type: 'json_object' }
       });
 
-      parsedData = JSON.parse(chatResponse.choices[0].message.content);[cite: 10]
-      saveToCache(normalizedKey, parsedData);[cite: 10]
+      parsedData = JSON.parse(chatResponse.choices[0].message.content);
+      saveToCache(normalizedKey, parsedData);
 
-    } catch (error) {[cite: 10]
-      console.error('Error during live scan:', error.message);[cite: 10]
-      return res.status(500).json({ error: 'Failed to analyze policy. Ensure the URL is valid.' });[cite: 10]
+    } catch (error) {
+      console.error('Error during live scan:', error.message);
+      return res.status(500).json({ error: 'Failed to analyze policy. Ensure the URL is valid.' });
     }
   }
 
-  const evaluation = calculatePersonalizedScore(parsedData.facts || {}, userPrefs);[cite: 10]
+  const evaluation = calculatePersonalizedScore(parsedData.facts || {}, userPrefs);
 
-  return res.json({[cite: 10]
-    appName: parsedData.appName || 'Unknown App',[cite: 10]
-    summary: parsedData.summary || 'No summary available.',[cite: 10]
-    privacyScore: evaluation.finalScore,[cite: 10]
-    violations: evaluation.violations,[cite: 10]
-    rawRedFlags: parsedData.rawRedFlags || [],[cite: 10]
-    facts: parsedData.facts || {}[cite: 10]
+  return res.json({
+    appName: parsedData.appName || 'Unknown App',
+    summary: parsedData.summary || 'No summary available.',
+    privacyScore: evaluation.finalScore,
+    violations: evaluation.violations,
+    rawRedFlags: parsedData.rawRedFlags || [],
+    facts: parsedData.facts || {}
   });
 });
 
-app.listen(PORT, () => {[cite: 10]
-  console.log(`PolAI backend running on http://localhost:${PORT}`);[cite: 10]
+app.listen(PORT, () => {
+  console.log(`PolAI backend running on http://localhost:${PORT}`);
 });
