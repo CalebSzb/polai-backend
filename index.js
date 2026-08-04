@@ -52,6 +52,49 @@ function normalizeUrlKey(url) {
     .replace(/\/$/, '');
 }
 
+// Helper: Formats user inputs (e.g. "discord" -> "https://www.discord.com/privacy")
+function resolveToValidUrl(inputUrl) {
+  let cleaned = inputUrl.trim();
+  if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
+    if (cleaned.includes('.')) {
+      cleaned = 'https://' + cleaned;
+    } else {
+      cleaned = `https://www.${cleaned}.com/privacy`;
+    }
+  }
+  return cleaned;
+}
+
+// Helper: Web Scraper with Fallback
+async function scrapePolicyText(targetUrl, originalQuery) {
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+  };
+
+  try {
+    const pageResponse = await axios.get(targetUrl, { headers, timeout: 10000 });
+    const $ = cheerio.load(pageResponse.data);
+    $('script, style, nav, footer, header, iframe').remove();
+    const text = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 30000);
+
+    if (text.length >= 200) return { text, finalUrl: targetUrl };
+  } catch (err) {
+    console.warn(`Primary scrape failed for ${targetUrl}, trying fallback...`);
+  }
+
+  // Fallback: If direct /privacy link failed on a single word search, try main domain
+  if (!originalQuery.includes('.')) {
+    const fallbackUrl = `https://www.${originalQuery}.com`;
+    const pageResponse = await axios.get(fallbackUrl, { headers, timeout: 10000 });
+    const $ = cheerio.load(pageResponse.data);
+    $('script, style, nav, footer, header, iframe').remove();
+    const text = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 30000);
+    if (text.length >= 200) return { text, finalUrl: fallbackUrl };
+  }
+
+  throw new Error('Unable to extract sufficient policy text from this link.');
+}
+
 // --- Dynamic Scoring Engine ---
 function calculatePersonalizedScore(facts, preferences) {
   let score = 100;
@@ -98,19 +141,47 @@ function calculatePersonalizedScore(facts, preferences) {
 
 // Health Check
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', message: 'PolAI Backend with MongoDB is running!' });
+  res.json({ status: 'ok', message: 'PolAI Backend is up and running!' });
 });
 
-// Privacy Policy Analysis Endpoint
+// --- NEW: App Store Search Dropdown Endpoint ---
+app.get('/api/search', async (req, res) => {
+  const query = req.query.q;
+  if (!query || query.trim().length < 2) {
+    return res.json([]);
+  }
+
+  try {
+    const iTunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=software&limit=5`;
+    const response = await axios.get(iTunesUrl, { timeout: 5000 });
+
+    const results = (response.data.results || []).map((appItem) => ({
+      id: appItem.trackId,
+      name: appItem.trackName,
+      developer: appItem.artistName,
+      icon: appItem.artworkUrl60 || appItem.artworkUrl100,
+      privacyUrl: appItem.sellerUrl || appItem.trackViewUrl || `https://www.${appItem.trackName.toLowerCase().replace(/[^a-z0-0]/g, '')}.com/privacy`
+    }));
+
+    return res.json(results);
+  } catch (err) {
+    console.error('App store search error:', err.message);
+    return res.status(500).json({ error: 'Failed to fetch search suggestions.' });
+  }
+});
+
+// --- Privacy Policy Analysis Endpoint ---
 app.post('/api/analyze', analyzeLimiter, async (req, res) => {
   const { url, preferences } = req.body;
 
-  if (!url) {
-    return res.status(400).json({ error: 'Please provide a valid URL or select an app.' });
+  if (!url || !url.trim()) {
+    return res.status(400).json({ error: 'Please provide a valid URL or search term.' });
   }
 
+  const rawInput = url.trim();
+  const formattedUrl = resolveToValidUrl(rawInput);
+  const normalizedKey = normalizeUrlKey(formattedUrl);
   const userPrefs = preferences || {};
-  const normalizedKey = normalizeUrlKey(url);
 
   let parsedData = null;
 
@@ -123,25 +194,11 @@ app.post('/api/analyze', analyzeLimiter, async (req, res) => {
       parsedData = cachedRecord;
     } else {
       // 2. Database Miss -> Scrape Page & Query Gemini
-      console.log(`🌐 [DATABASE MISS] Scraping URL: ${url}`);
-      const pageResponse = await axios.get(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        },
-        timeout: 10000
-      });
+      console.log(`🌐 [DATABASE MISS] Scraping URL: ${formattedUrl}`);
 
-      const $ = cheerio.load(pageResponse.data);
-      $('script, style, nav, footer, header, iframe').remove();
-      const cleanText = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 30000);
+      const { text: cleanText } = await scrapePolicyText(formattedUrl, rawInput);
 
-      if (cleanText.length < 200) {
-        return res.status(400).json({
-          error: 'Unable to extract text from this page. Ensure the link points directly to legal text.'
-        });
-      }
-
-      console.log(`🤖 Requesting clause analysis from Gemini...`);
+      console.log(`🤖 Requesting clause analysis from Gemini (${cleanText.length} chars)...`);
 
       const model = genAI.getGenerativeModel({
         model: "gemini-1.5-flash",
@@ -177,10 +234,10 @@ ${cleanText}
       const result = await model.generateContent(prompt);
       parsedData = JSON.parse(result.response.text());
 
-      // Save newly scanned policy to MongoDB Atlas
+      // Save to MongoDB Atlas
       await Policy.create({
         urlKey: normalizedKey,
-        appName: parsedData.appName,
+        appName: parsedData.appName || rawInput,
         summary: parsedData.summary,
         facts: parsedData.facts,
         rawRedFlags: parsedData.rawRedFlags
@@ -192,7 +249,7 @@ ${cleanText}
     const evaluation = calculatePersonalizedScore(parsedData.facts || {}, userPrefs);
 
     return res.json({
-      appName: parsedData.appName || 'Unknown App',
+      appName: parsedData.appName || rawInput,
       summary: parsedData.summary || 'No summary available.',
       privacyScore: evaluation.finalScore,
       violations: evaluation.violations,
@@ -202,7 +259,7 @@ ${cleanText}
 
   } catch (error) {
     console.error('Error during live scan:', error.message);
-    return res.status(500).json({ error: 'Failed to analyze policy. Ensure the URL is valid.' });
+    return res.status(500).json({ error: 'Failed to analyze policy. Ensure the URL is valid or select an app from the search suggestions.' });
   }
 });
 
