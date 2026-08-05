@@ -201,7 +201,7 @@ app.post('/api/analyze', analyzeLimiter, async (req, res) => {
       console.log(`🤖 Requesting clause analysis from Gemini (${cleanText.length} chars)...`);
 
       const model = genAI.getGenerativeModel({
-        model: "gemini-2.5-flash",
+        model: "gemini-3.5-flash-lite",
         generationConfig: { responseMimeType: "application/json" }
       });
 
