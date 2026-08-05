@@ -5,16 +5,12 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 const rateLimit = require('express-rate-limit');
 const mongoose = require('mongoose');
-const rawGplay = require('google-play-scraper');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
-
-// Safely handle google-play-scraper ESM/CommonJS export differences
-const gplay = rawGplay.search ? rawGplay : (rawGplay.default || rawGplay);
 
 const app = express();
 const PORT = process.env.PORT || 10000;
 
-// ⚡ 1. Enable trust proxy BEFORE rate limiters or other middleware
+// ⚡ 1. Enable trust proxy BEFORE rate limiters or middleware
 app.set('trust proxy', 1);
 
 // 2. Middleware & Rate Limiting
@@ -23,7 +19,7 @@ app.use(express.json());
 
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // Limit each IP to 100 requests per 15 mins
+  max: 100, // Limit each IP to 100 requests per window
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -58,21 +54,21 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 function normalizeUrl(input) {
   let str = input.trim().toLowerCase();
 
-  // If it's already a full URL
+  // If already a full URL
   if (str.startsWith('http://') || str.startsWith('https://')) {
     return str;
   }
 
-  // If it has a domain extension like example.com
+  // If domain extension present (e.g., spotify.com)
   if (str.includes('.')) {
     return `https://${str}`;
   }
 
-  // Plain word fallback (e.g. "takealot" -> "https://www.takealot.com")
+  // Fallback for plain keywords (e.g. "takealot" -> "https://www.takealot.com")
   return `https://www.${str}.com`;
 }
 
-// 5. Enhanced Web Scraper & Policy Extractor
+// 5. Web Scraper Function
 async function scrapePolicyText(rawQuery) {
   const targetUrl = normalizeUrl(rawQuery);
   const headers = {
@@ -82,26 +78,6 @@ async function scrapePolicyText(rawQuery) {
     'Accept-Language': 'en-US,en;q=0.5',
   };
 
-  // Check if it's a Google Play Store App URL
-  if (targetUrl.includes('play.google.com/store/apps/details')) {
-    const urlParams = new URLSearchParams(targetUrl.split('?')[1]);
-    const appId = urlParams.get('id');
-    if (appId) {
-      try {
-        const appDetails = await gplay.app({ appId });
-        if (appDetails.privacyPolicy) {
-          return await scrapePolicyText(appDetails.privacyPolicy);
-        }
-        // Fallback: use store description if no explicit privacy URL exists
-        if (appDetails.description && appDetails.description.length >= 200) {
-          return { text: appDetails.description, finalUrl: targetUrl };
-        }
-      } catch (err) {
-        console.warn(`Failed to pull Play Store metadata for ${appId}`);
-      }
-    }
-  }
-
   // Primary Scrape Attempt
   try {
     const pageResponse = await axios.get(targetUrl, {
@@ -110,6 +86,15 @@ async function scrapePolicyText(rawQuery) {
       maxRedirects: 5,
     });
     const $ = cheerio.load(pageResponse.data);
+
+    // If Apple App Store URL, try pulling explicit privacy link from the page
+    if (targetUrl.includes('apps.apple.com')) {
+      const appStorePrivacyLink = $('a[href*="privacy"]').attr('href');
+      if (appStorePrivacyLink && !appStorePrivacyLink.includes('apps.apple.com')) {
+        return await scrapePolicyText(appStorePrivacyLink);
+      }
+    }
+
     $('script, style, nav, footer, header, iframe, noscript').remove();
     const text = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 30000);
 
@@ -117,10 +102,10 @@ async function scrapePolicyText(rawQuery) {
       return { text, finalUrl: targetUrl };
     }
   } catch (err) {
-    console.warn(`Primary scrape failed for ${targetUrl}, trying direct privacy path...`);
+    console.warn(`Primary scrape failed for ${targetUrl}, attempting fallback privacy route...`);
   }
 
-  // Fallback Scrape Attempt: Appending /privacy safely
+  // Fallback Scrape Attempt: Append /privacy safely
   if (!targetUrl.endsWith('/privacy')) {
     const cleanUrl = targetUrl.replace(/\/$/, '');
     const privacyUrl = `${cleanUrl}/privacy`;
@@ -148,7 +133,7 @@ app.get('/', (req, res) => {
   res.send('PolAI Backend is up and running!');
 });
 
-// 🔍 Live Search / Autocomplete Suggestions Route
+// 🍎 Live iTunes App Search Endpoint
 app.get('/api/search', async (req, res) => {
   const { q } = req.query;
   if (!q || q.trim().length === 0) {
@@ -156,23 +141,26 @@ app.get('/api/search', async (req, res) => {
   }
 
   try {
-    const results = await gplay.search({
-      term: q,
-      num: 5,
+    const response = await axios.get('https://itunes.apple.com/search', {
+      params: {
+        term: q,
+        entity: 'software',
+        limit: 5,
+      },
+      timeout: 5000,
     });
 
-    const suggestions = results.map((app) => ({
-      title: app.title,
-      appId: app.appId,
-      developer: app.developer,
-      icon: app.icon,
-      url: app.url,
-      privacyPolicy: app.privacyPolicy || null,
+    const suggestions = (response.data.results || []).map((app) => ({
+      title: app.trackName,
+      bundleId: app.bundleId,
+      developer: app.sellerName,
+      icon: app.artworkUrl100,
+      url: app.trackViewUrl,
     }));
 
     return res.json(suggestions);
   } catch (err) {
-    console.error('Search suggestions error:', err.message);
+    console.error('iTunes search suggestions error:', err.message);
     return res.status(500).json({ error: 'Failed to fetch search suggestions.' });
   }
 });
@@ -196,12 +184,12 @@ app.post('/api/analyze', async (req, res) => {
 
     console.log(`🌐 [DATABASE MISS] Scraping URL: ${targetQuery}`);
 
-    // Perform Live Web Scrape
+    // Perform Live Scrape
     const { text, finalUrl } = await scrapePolicyText(targetQuery);
 
     console.log(`🤖 Requesting clause analysis from Gemini (${text.length} chars)...`);
 
-    // Call Gemini API using updated model string
+    // Call Gemini API using model gemini-2.5-flash
     const model = genAI.getGenerativeModel({
       model: 'gemini-2.5-flash',
       generationConfig: { responseMimeType: 'application/json' },
@@ -218,7 +206,7 @@ app.post('/api/analyze', async (req, res) => {
     const responseText = result.response.text();
     const analysisData = JSON.parse(responseText);
 
-    // Save result to MongoDB
+    // Save result to MongoDB Cache
     try {
       await Policy.create({
         query: targetQuery.toLowerCase(),
