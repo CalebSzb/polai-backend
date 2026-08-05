@@ -5,8 +5,11 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 const rateLimit = require('express-rate-limit');
 const mongoose = require('mongoose');
-const gplay = require('google-play-scraper');
+const rawGplay = require('google-play-scraper');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
+
+// Safely handle google-play-scraper ESM/CommonJS export differences
+const gplay = rawGplay.search ? rawGplay : (rawGplay.default || rawGplay);
 
 const app = express();
 const PORT = process.env.PORT || 10000;
@@ -198,9 +201,9 @@ app.post('/api/analyze', async (req, res) => {
 
     console.log(`🤖 Requesting clause analysis from Gemini (${text.length} chars)...`);
 
-    // Call Gemini API using model gemini-2.5-flash
+    // Call Gemini API using updated model string
     const model = genAI.getGenerativeModel({
-      model: 'gemini-2.5-flash-lite',
+      model: 'gemini-2.5-flash',
       generationConfig: { responseMimeType: 'application/json' },
     });
 
