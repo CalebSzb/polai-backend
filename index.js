@@ -275,11 +275,11 @@ app.get('/api/search', async (req, res) => {
     });
 
     const suggestions = (response.data.results || []).map((app) => ({
-      title: app.trackName,
-      bundleId: app.bundleId,
+      id: app.trackId,
+      name: app.trackName,
       developer: app.sellerName,
       icon: app.artworkUrl100,
-      url: app.trackViewUrl,
+      privacyUrl: app.trackViewUrl,
     }));
 
     return res.json(suggestions);
