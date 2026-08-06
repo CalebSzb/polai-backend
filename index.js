@@ -153,31 +153,40 @@ const DEFAULT_PREFERENCES = {
   blockIndefiniteRetention: true,
 };
 
-// Extra points deducted per currently-active boundary the app violates, on
-// top of the objective severity score. Kept modest since the objective
-// score below already has real range to move in.
-const PENALTY_PER_VIOLATION = 6;
-
 // 6. Deterministic scoring — no AI involved past fact extraction.
-// Score = 100 * (1 - weighted deduction / max possible weighted deduction).
-// Normalizing against the max means even an app that trips most facts at
-// "high" lands somewhere low-but-differentiated (e.g. ~15-25), rather than
-// every bad actor collapsing to an identical 0 with no room to express
-// "how much worse" one violator is than another.
-function computeObjectiveScore(facts) {
+//
+// ONE formula, not two stacked ones. A boundary the user has OFF means "I
+// don't care about this" -> that fact contributes nothing to the score,
+// regardless of how severe it is. A boundary they have ON means "I care
+// about this" -> its weighted severity counts toward the deduction.
+//
+// This replaces an earlier version that computed an "objective" severity
+// score and then separately subtracted more points per active violation —
+// which double-counted the same facts twice and collapsed almost any large
+// app's score to 0 once more than a few boundaries were toggled on. Caring
+// about nothing now correctly yields 100 (nothing you asked to be protected
+// from is being violated); caring about everything yields the full
+// severity-weighted score for the app, which can legitimately still be low
+// for a heavy offender, but only counted once.
+//
+// Normalizing by the FIXED total weight (not just the active subset) keeps
+// the scale consistent and monotonic: caring about fewer things can only
+// ever raise your score, never lower it, and a given app's "care about
+// everything" score is always the same number regardless of how you got
+// there.
+function computePersonalizedScore(facts, preferences) {
+  const activePrefs = preferences && Object.keys(preferences).length ? preferences : DEFAULT_PREFERENCES;
   let weightedDeduction = 0;
-  for (const key of FACT_KEYS) {
-    const severity = facts?.[key]?.severity || 'none';
+
+  for (const [prefKey, { factKey }] of Object.entries(PREFERENCE_TO_FACT)) {
+    if (activePrefs[prefKey] !== true) continue; // user doesn't care about this boundary -> ignore it
+    const severity = facts?.[factKey]?.severity || 'none';
     const multiplier = SEVERITY_MULTIPLIERS[severity] ?? 0;
-    weightedDeduction += (FACT_WEIGHTS[key] || 0) * multiplier;
+    weightedDeduction += (FACT_WEIGHTS[factKey] || 0) * multiplier;
   }
+
   const score = 100 * (1 - weightedDeduction / TOTAL_FACT_WEIGHT);
   return Math.max(0, Math.min(100, Math.round(score)));
-}
-
-function personalizeScore(baseScore, violationsCount) {
-  const adjusted = baseScore - violationsCount * PENALTY_PER_VIOLATION;
-  return Math.max(0, Math.min(100, Math.round(adjusted)));
 }
 
 function computeViolations(facts, preferences) {
@@ -194,6 +203,7 @@ function computeViolations(facts, preferences) {
   }
   return violations;
 }
+
 
 // 7. Helper: Ensure string is a full valid URL
 function normalizeUrl(input) {
