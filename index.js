@@ -62,9 +62,7 @@ async function cleanupStaleIndexes() {
 
 // Bump this whenever the shape of `analysis` (facts/severity/fields) changes.
 // Cached documents tagged with an older version are treated as a cache MISS
-// rather than being read with assumptions that no longer hold — e.g. the
-// facts[key] boolean -> {present, severity} change this file just went
-// through would otherwise be silently misread as "everything is fine".
+// rather than being read with assumptions that no longer hold.
 const ANALYSIS_SCHEMA_VERSION = 2;
 
 // MongoDB Cache Schema
@@ -89,10 +87,9 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 // -----------------------------------------------------
 // Architecture: Gemini's ONLY job is extraction — for each fact, does the
 // policy do this (true/false) and how severe is it in context (none/low/
-// medium/high)? All scoring math (objective score + personalized violations)
-// is deterministic code below, not model output. This keeps the score
-// reproducible, auditable, and immediately responsive to preference changes
-// without re-calling the AI.
+// medium/high)? All scoring math is deterministic code below, not model
+// output. This keeps the score reproducible, auditable, and immediately
+// responsive to preference changes without re-calling the AI.
 
 const FACT_KEYS = [
   'sellsOrSharesData',
@@ -107,13 +104,28 @@ const FACT_KEYS = [
 
 const SEVERITY_LEVELS = ['none', 'low', 'medium', 'high'];
 
-// Points deducted from the objective 100-point base score per severity level
-// present in the policy. Applied once per fact, regardless of user preferences.
-const SEVERITY_POINTS = {
+// Relative importance of each fact CATEGORY, independent of severity —
+// selling data and biometric collection matter more than ad identifiers.
+// These are proportions, not a scale that has to sum to 100.
+const FACT_WEIGHTS = {
+  sellsOrSharesData: 3,
+  tracksLocation: 2,
+  usesDataForAiTraining: 2,
+  readsClipboard: 2,
+  collectsBiometrics: 3,
+  usesAdIdentifiers: 1,
+  syncsContacts: 2,
+  retainsDataIndefinitely: 2,
+};
+const TOTAL_FACT_WEIGHT = Object.values(FACT_WEIGHTS).reduce((sum, w) => sum + w, 0); // 17
+
+// How much of a fact's weight actually applies, based on Gemini's
+// contextual severity judgment for that fact.
+const SEVERITY_MULTIPLIERS = {
   none: 0,
-  low: 5,
-  medium: 12,
-  high: 22,
+  low: 0.33,
+  medium: 0.66,
+  high: 1,
 };
 
 // Keys here must match UserPreferences (settings.tsx) on the left and a
@@ -142,17 +154,24 @@ const DEFAULT_PREFERENCES = {
 };
 
 // Extra points deducted per currently-active boundary the app violates, on
-// top of the objective severity score. This is what makes the score respond
-// to the user's toggles instead of staying fixed.
-const PENALTY_PER_VIOLATION = 8;
+// top of the objective severity score. Kept modest since the objective
+// score below already has real range to move in.
+const PENALTY_PER_VIOLATION = 6;
 
-// 6. Deterministic scoring — no AI involved past fact extraction
+// 6. Deterministic scoring — no AI involved past fact extraction.
+// Score = 100 * (1 - weighted deduction / max possible weighted deduction).
+// Normalizing against the max means even an app that trips most facts at
+// "high" lands somewhere low-but-differentiated (e.g. ~15-25), rather than
+// every bad actor collapsing to an identical 0 with no room to express
+// "how much worse" one violator is than another.
 function computeObjectiveScore(facts) {
-  let score = 100;
+  let weightedDeduction = 0;
   for (const key of FACT_KEYS) {
     const severity = facts?.[key]?.severity || 'none';
-    score -= SEVERITY_POINTS[severity] ?? 0;
+    const multiplier = SEVERITY_MULTIPLIERS[severity] ?? 0;
+    weightedDeduction += (FACT_WEIGHTS[key] || 0) * multiplier;
   }
+  const score = 100 * (1 - weightedDeduction / TOTAL_FACT_WEIGHT);
   return Math.max(0, Math.min(100, Math.round(score)));
 }
 
@@ -442,7 +461,7 @@ app.post('/api/analyze', async (req, res) => {
             createdAt: new Date(), // reset the 7-day TTL clock on refresh
           },
         },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       console.log(`💾 Saved analysis to MongoDB Atlas for: ${targetQuery} (schema v${ANALYSIS_SCHEMA_VERSION})`);
     } catch (dbErr) {
