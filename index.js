@@ -10,7 +10,7 @@ const { GoogleGenerativeAI } = require('@google/generative-ai');
 const app = express();
 const PORT = process.env.PORT || 10000;
 
-// ⚡ 1. Enable trust proxy BEFORE rate limiters or middleware
+// 1. Enable trust proxy BEFORE rate limiters or middleware
 app.set('trust proxy', 1);
 
 // 2. Middleware & Rate Limiting
@@ -38,10 +38,14 @@ if (!MONGODB_URI) {
 }
 
 // MongoDB Cache Schema
+// NOTE: We only cache the *app-level* facts (preference-independent). Violations
+// are computed per-request from whichever preferences the caller sends, so a
+// cache hit still reflects that user's current settings instead of whoever
+// scanned the app first.
 const PolicySchema = new mongoose.Schema({
   query: { type: String, required: true, unique: true },
   url: String,
-  analysis: Object,
+  analysis: Object, // { appName, summary, privacyScore, facts, rawRedFlags }
   createdAt: { type: Date, default: Date.now, expires: '7d' }, // 7 days auto-expire
 });
 
@@ -50,25 +54,59 @@ const Policy = mongoose.models.Policy || mongoose.model('Policy', PolicySchema);
 // 4. Initialize Gemini AI Client
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
-// Helper: Ensure string is a full valid URL
+// 5. Preference <-> Fact mapping
+// Keys here must match UserPreferences (settings.tsx) on the left and
+// the `facts` object we ask Gemini to return on the right.
+const PREFERENCE_TO_FACT = {
+  blockDataSharing: { factKey: 'sellsOrSharesData', message: 'Shares or sells your data with third parties.' },
+  blockLocationTracking: { factKey: 'tracksLocation', message: 'Tracks your approximate or precise location.' },
+  blockAiTraining: { factKey: 'usesDataForAiTraining', message: 'Uses your content to train AI models.' },
+  blockClipboardAccess: { factKey: 'readsClipboard', message: 'Reads clipboard or device sensor data.' },
+  blockBiometrics: { factKey: 'collectsBiometrics', message: 'Collects biometric identifiers (face, voice, etc).' },
+  blockAdIdentifiers: { factKey: 'usesAdIdentifiers', message: 'Uses ad identifiers (IDFA/AAID) for tracking.' },
+  blockContactSync: { factKey: 'syncsContacts', message: 'Syncs or uploads your contact list.' },
+  blockIndefiniteRetention: { factKey: 'retainsDataIndefinitely', message: 'Retains your data indefinitely.' },
+};
+
+// Mirrors defaultPreferences in settings.tsx, used when a client sends none.
+const DEFAULT_PREFERENCES = {
+  blockDataSharing: true,
+  blockLocationTracking: true,
+  blockAiTraining: true,
+  blockClipboardAccess: false,
+  blockBiometrics: true,
+  blockAdIdentifiers: true,
+  blockContactSync: false,
+  blockIndefiniteRetention: true,
+};
+
+function computeViolations(facts, preferences) {
+  if (!facts) return [];
+  const activePrefs = preferences && Object.keys(preferences).length ? preferences : DEFAULT_PREFERENCES;
+  const violations = [];
+
+  for (const [prefKey, { factKey, message }] of Object.entries(PREFERENCE_TO_FACT)) {
+    if (activePrefs[prefKey] === true && facts[factKey] === true) {
+      violations.push(message);
+    }
+  }
+  return violations;
+}
+
+// 6. Helper: Ensure string is a full valid URL
 function normalizeUrl(input) {
   let str = input.trim().toLowerCase();
 
-  // If already a full URL
   if (str.startsWith('http://') || str.startsWith('https://')) {
     return str;
   }
-
-  // If domain extension present (e.g., spotify.com)
   if (str.includes('.')) {
     return `https://${str}`;
   }
-
-  // Fallback for plain keywords (e.g. "takealot" -> "https://www.takealot.com")
   return `https://www.${str}.com`;
 }
 
-// 5. Web Scraper Function
+// 7. Web Scraper Function
 async function scrapePolicyText(rawQuery) {
   const targetUrl = normalizeUrl(rawQuery);
   const headers = {
@@ -127,13 +165,99 @@ async function scrapePolicyText(rawQuery) {
   throw new Error('Unable to extract sufficient policy text from this link or domain.');
 }
 
-// 6. Routes
+// 8. Gemini analysis with a strict, locked-down JSON schema.
+// This is preference-independent — it only describes what the app DOES.
+// Violations against a specific user's preferences are computed separately.
+const ANALYSIS_SCHEMA = {
+  type: 'object',
+  properties: {
+    appName: { type: 'string' },
+    summary: { type: 'string' },
+    privacyScore: {
+      type: 'integer',
+      description: '0-100 where 100 = excellent privacy practices and 0 = terrible.',
+    },
+    facts: {
+      type: 'object',
+      properties: {
+        sellsOrSharesData: { type: 'boolean' },
+        tracksLocation: { type: 'boolean' },
+        usesDataForAiTraining: { type: 'boolean' },
+        readsClipboard: { type: 'boolean' },
+        collectsBiometrics: { type: 'boolean' },
+        usesAdIdentifiers: { type: 'boolean' },
+        syncsContacts: { type: 'boolean' },
+        retainsDataIndefinitely: { type: 'boolean' },
+      },
+      required: [
+        'sellsOrSharesData',
+        'tracksLocation',
+        'usesDataForAiTraining',
+        'readsClipboard',
+        'collectsBiometrics',
+        'usesAdIdentifiers',
+        'syncsContacts',
+        'retainsDataIndefinitely',
+      ],
+    },
+    rawRedFlags: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Short, specific quotes or close paraphrases of concerning clauses found in the text.',
+    },
+  },
+  required: ['appName', 'summary', 'privacyScore', 'facts', 'rawRedFlags'],
+};
+
+async function analyzeWithGemini(text) {
+  const model = genAI.getGenerativeModel({
+    model: 'gemini-3.5-flash-lite',
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: ANALYSIS_SCHEMA,
+    },
+  });
+
+  const prompt = `
+    You are auditing a privacy policy. Read the text below and return ONLY a JSON object
+    matching the required schema exactly — no markdown, no commentary, no extra fields.
+
+    Guidance:
+    - "facts" booleans must reflect what the policy text actually states or clearly implies.
+      If something is not mentioned, set it to false rather than guessing true.
+    - "privacyScore" should reflect overall data-handling quality: fewer/less severe
+      practices in "facts" and "rawRedFlags" => higher score.
+    - "rawRedFlags" should be short, specific, human-readable descriptions of concerning
+      clauses (paraphrased, not verbatim quotes).
+
+    Privacy Policy Text:
+    ${text}
+  `;
+
+  const result = await model.generateContent(prompt);
+  const responseText = result.response.text();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(responseText);
+  } catch (err) {
+    throw new Error('Gemini returned a non-JSON or malformed response.');
+  }
+
+  if (!parsed.facts || !parsed.appName || typeof parsed.privacyScore !== 'number') {
+    throw new Error('Gemini response did not match the expected analysis schema.');
+  }
+
+  return parsed;
+}
+
+// 9. Routes
 
 app.get('/', (req, res) => {
   res.send('PolAI Backend is up and running!');
 });
 
-// 🍎 Live iTunes App Search Endpoint
+// Live iTunes App Search Endpoint
 app.get('/api/search', async (req, res) => {
   const { q } = req.query;
   if (!q || q.trim().length === 0) {
@@ -165,9 +289,9 @@ app.get('/api/search', async (req, res) => {
   }
 });
 
-// 🤖 Main Privacy Policy Scan & Analysis Endpoint
+// Main Privacy Policy Scan & Analysis Endpoint
 app.post('/api/analyze', async (req, res) => {
-  const { url, query } = req.body;
+  const { url, query, preferences } = req.body;
   const targetQuery = (query || url || '').trim();
 
   if (!targetQuery) {
@@ -175,58 +299,50 @@ app.post('/api/analyze', async (req, res) => {
   }
 
   try {
-    // Check MongoDB Cache First
+    // Check MongoDB Cache First (cache holds facts/summary only, not violations)
     const cachedPolicy = await Policy.findOne({ query: targetQuery.toLowerCase() });
     if (cachedPolicy) {
-      console.log(`⚡ [DATABASE HIT] Returning stored audit from MongoDB for: ${targetQuery}`);
-      return res.json({ source: 'cache', data: cachedPolicy.analysis });
+      console.log(`⚡ [CACHE HIT] Returning stored audit from MongoDB for: ${targetQuery}`);
+      const violations = computeViolations(cachedPolicy.analysis.facts, preferences);
+      return res.json({
+        source: 'cache',
+        data: { ...cachedPolicy.analysis, violations },
+      });
     }
 
-    console.log(`🌐 [DATABASE MISS] Scraping URL: ${targetQuery}`);
+    console.log(`🌐 [CACHE MISS] Scraping URL: ${targetQuery}`);
 
     // Perform Live Scrape
     const { text, finalUrl } = await scrapePolicyText(targetQuery);
 
     console.log(`🤖 Requesting clause analysis from Gemini (${text.length} chars)...`);
+    const coreAnalysis = await analyzeWithGemini(text);
 
-    // Call Gemini API using model gemini-2.5-flash
-    const model = genAI.getGenerativeModel({
-      model: 'gemini-3.5-flash-lite',
-      generationConfig: { responseMimeType: 'application/json' },
-    });
-
-    const prompt = `
-      Analyze the following privacy policy text and provide a JSON response summarizing key privacy concerns, data collection, third-party sharing, user rights, and an overall risk score (1-100).
-
-      Privacy Policy Text:
-      ${text}
-    `;
-
-    const result = await model.generateContent(prompt);
-    const responseText = result.response.text();
-    const analysisData = JSON.parse(responseText);
-
-    // Save result to MongoDB Cache
+    // Save the preference-independent core analysis to cache
     try {
       await Policy.create({
         query: targetQuery.toLowerCase(),
         url: finalUrl,
-        analysis: analysisData,
+        analysis: coreAnalysis,
       });
       console.log(`💾 Saved analysis to MongoDB Atlas for: ${targetQuery}`);
     } catch (dbErr) {
       console.error('Failed to save to database cache:', dbErr.message);
     }
 
-    return res.json({ source: 'live', data: analysisData });
+    const violations = computeViolations(coreAnalysis.facts, preferences);
 
+    return res.json({
+      source: 'live',
+      data: { ...coreAnalysis, violations },
+    });
   } catch (error) {
     console.error('Error during live scan:', error.message);
     return res.status(500).json({ error: error.message || 'An error occurred during analysis.' });
   }
 });
 
-// 7. Start Server
+// 10. Start Server
 app.listen(PORT, () => {
   console.log(`PolAI backend running on port ${PORT}`);
 });
