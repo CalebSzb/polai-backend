@@ -33,19 +33,50 @@ if (!MONGODB_URI) {
 } else {
   mongoose
     .connect(MONGODB_URI)
-    .then(() => console.log('✅ Connected to MongoDB Atlas Cloud Database'))
+    .then(async () => {
+      console.log('✅ Connected to MongoDB Atlas Cloud Database');
+      await cleanupStaleIndexes();
+    })
     .catch((err) => console.error('❌ MongoDB Connection Error:', err.message));
 }
 
+// Drops any index on the policies collection that isn't defined by the current
+// PolicySchema (e.g. leftover unique indexes from an earlier schema version,
+// like a stray "urlKey" field that no longer exists but still enforces
+// uniqueness on `null`, breaking every insert after the first).
+async function cleanupStaleIndexes() {
+  const expectedIndexNames = new Set(['_id_', 'query_1']);
+  try {
+    const existingIndexes = await Policy.collection.indexes();
+    for (const idx of existingIndexes) {
+      if (!expectedIndexNames.has(idx.name)) {
+        console.warn(`⚠️  Dropping stale index "${idx.name}" not present in current schema...`);
+        await Policy.collection.dropIndex(idx.name);
+        console.log(`🧹 Dropped stale index: ${idx.name}`);
+      }
+    }
+  } catch (err) {
+    console.warn('Index cleanup skipped:', err.message);
+  }
+}
+
+// Bump this whenever the shape of `analysis` (facts/severity/fields) changes.
+// Cached documents tagged with an older version are treated as a cache MISS
+// rather than being read with assumptions that no longer hold — e.g. the
+// facts[key] boolean -> {present, severity} change this file just went
+// through would otherwise be silently misread as "everything is fine".
+const ANALYSIS_SCHEMA_VERSION = 2;
+
 // MongoDB Cache Schema
 // NOTE: We only cache the *app-level* facts (preference-independent). Violations
-// are computed per-request from whichever preferences the caller sends, so a
-// cache hit still reflects that user's current settings instead of whoever
-// scanned the app first.
+// and the final score are computed per-request from whichever preferences the
+// caller sends, so a cache hit still reflects that user's current settings
+// instead of whoever scanned the app first.
 const PolicySchema = new mongoose.Schema({
   query: { type: String, required: true, unique: true },
   url: String,
-  analysis: Object, // { appName, summary, privacyScore, facts, rawRedFlags }
+  analysis: Object, // { appName, summary, facts, rawRedFlags } -- no score stored, computed on read
+  schemaVersion: { type: Number, default: ANALYSIS_SCHEMA_VERSION },
   createdAt: { type: Date, default: Date.now, expires: '7d' }, // 7 days auto-expire
 });
 
@@ -54,9 +85,39 @@ const Policy = mongoose.models.Policy || mongoose.model('Policy', PolicySchema);
 // 4. Initialize Gemini AI Client
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
-// 5. Preference <-> Fact mapping
-// Keys here must match UserPreferences (settings.tsx) on the left and
-// the `facts` object we ask Gemini to return on the right.
+// 5. Fact keys, severity scale, and preference mapping
+// -----------------------------------------------------
+// Architecture: Gemini's ONLY job is extraction — for each fact, does the
+// policy do this (true/false) and how severe is it in context (none/low/
+// medium/high)? All scoring math (objective score + personalized violations)
+// is deterministic code below, not model output. This keeps the score
+// reproducible, auditable, and immediately responsive to preference changes
+// without re-calling the AI.
+
+const FACT_KEYS = [
+  'sellsOrSharesData',
+  'tracksLocation',
+  'usesDataForAiTraining',
+  'readsClipboard',
+  'collectsBiometrics',
+  'usesAdIdentifiers',
+  'syncsContacts',
+  'retainsDataIndefinitely',
+];
+
+const SEVERITY_LEVELS = ['none', 'low', 'medium', 'high'];
+
+// Points deducted from the objective 100-point base score per severity level
+// present in the policy. Applied once per fact, regardless of user preferences.
+const SEVERITY_POINTS = {
+  none: 0,
+  low: 5,
+  medium: 12,
+  high: 22,
+};
+
+// Keys here must match UserPreferences (settings.tsx) on the left and a
+// FACT_KEYS entry on the right.
 const PREFERENCE_TO_FACT = {
   blockDataSharing: { factKey: 'sellsOrSharesData', message: 'Shares or sells your data with third parties.' },
   blockLocationTracking: { factKey: 'tracksLocation', message: 'Tracks your approximate or precise location.' },
@@ -80,20 +141,42 @@ const DEFAULT_PREFERENCES = {
   blockIndefiniteRetention: true,
 };
 
+// Extra points deducted per currently-active boundary the app violates, on
+// top of the objective severity score. This is what makes the score respond
+// to the user's toggles instead of staying fixed.
+const PENALTY_PER_VIOLATION = 8;
+
+// 6. Deterministic scoring — no AI involved past fact extraction
+function computeObjectiveScore(facts) {
+  let score = 100;
+  for (const key of FACT_KEYS) {
+    const severity = facts?.[key]?.severity || 'none';
+    score -= SEVERITY_POINTS[severity] ?? 0;
+  }
+  return Math.max(0, Math.min(100, Math.round(score)));
+}
+
+function personalizeScore(baseScore, violationsCount) {
+  const adjusted = baseScore - violationsCount * PENALTY_PER_VIOLATION;
+  return Math.max(0, Math.min(100, Math.round(adjusted)));
+}
+
 function computeViolations(facts, preferences) {
   if (!facts) return [];
   const activePrefs = preferences && Object.keys(preferences).length ? preferences : DEFAULT_PREFERENCES;
   const violations = [];
 
   for (const [prefKey, { factKey, message }] of Object.entries(PREFERENCE_TO_FACT)) {
-    if (activePrefs[prefKey] === true && facts[factKey] === true) {
-      violations.push(message);
+    const entry = facts[factKey];
+    if (activePrefs[prefKey] === true && entry?.present === true) {
+      const severity = entry.severity || 'unknown';
+      violations.push(`${message} (severity: ${severity})`);
     }
   }
   return violations;
 }
 
-// 6. Helper: Ensure string is a full valid URL
+// 7. Helper: Ensure string is a full valid URL
 function normalizeUrl(input) {
   let str = input.trim().toLowerCase();
 
@@ -106,7 +189,7 @@ function normalizeUrl(input) {
   return `https://www.${str}.com`;
 }
 
-// 7. Web Scraper Function
+// 8. Web Scraper Function
 async function scrapePolicyText(rawQuery) {
   const targetUrl = normalizeUrl(rawQuery);
   const headers = {
@@ -165,49 +248,56 @@ async function scrapePolicyText(rawQuery) {
   throw new Error('Unable to extract sufficient policy text from this link or domain.');
 }
 
-// 8. Gemini analysis with a strict, locked-down JSON schema.
-// This is preference-independent — it only describes what the app DOES.
-// Violations against a specific user's preferences are computed separately.
+// 9. Gemini extraction schema.
+// Gemini extracts FACTS ONLY — presence + contextual severity per fact,
+// a summary, and red flags. It never assigns a numeric score; that's
+// computed deterministically in computeObjectiveScore() above.
+const FACT_PROPERTIES = FACT_KEYS.reduce((acc, key) => {
+  acc[key] = {
+    type: 'object',
+    properties: {
+      present: { type: 'boolean' },
+      severity: { type: 'string', enum: SEVERITY_LEVELS },
+    },
+    required: ['present', 'severity'],
+  };
+  return acc;
+}, {});
+
 const ANALYSIS_SCHEMA = {
   type: 'object',
   properties: {
     appName: { type: 'string' },
     summary: { type: 'string' },
-    privacyScore: {
-      type: 'integer',
-      description: '0-100 where 100 = excellent privacy practices and 0 = terrible.',
-    },
     facts: {
       type: 'object',
-      properties: {
-        sellsOrSharesData: { type: 'boolean' },
-        tracksLocation: { type: 'boolean' },
-        usesDataForAiTraining: { type: 'boolean' },
-        readsClipboard: { type: 'boolean' },
-        collectsBiometrics: { type: 'boolean' },
-        usesAdIdentifiers: { type: 'boolean' },
-        syncsContacts: { type: 'boolean' },
-        retainsDataIndefinitely: { type: 'boolean' },
-      },
-      required: [
-        'sellsOrSharesData',
-        'tracksLocation',
-        'usesDataForAiTraining',
-        'readsClipboard',
-        'collectsBiometrics',
-        'usesAdIdentifiers',
-        'syncsContacts',
-        'retainsDataIndefinitely',
-      ],
+      properties: FACT_PROPERTIES,
+      required: FACT_KEYS,
     },
     rawRedFlags: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Short, specific quotes or close paraphrases of concerning clauses found in the text.',
+      description: 'Short, specific paraphrases of concerning clauses found in the text.',
     },
   },
-  required: ['appName', 'summary', 'privacyScore', 'facts', 'rawRedFlags'],
+  required: ['appName', 'summary', 'facts', 'rawRedFlags'],
 };
+
+function validateParsedAnalysis(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  if (typeof parsed.appName !== 'string' || typeof parsed.summary !== 'string') return false;
+  if (!parsed.facts || typeof parsed.facts !== 'object') return false;
+
+  for (const key of FACT_KEYS) {
+    const entry = parsed.facts[key];
+    if (!entry || typeof entry.present !== 'boolean' || !SEVERITY_LEVELS.includes(entry.severity)) {
+      return false;
+    }
+  }
+
+  if (!Array.isArray(parsed.rawRedFlags)) return false;
+  return true;
+}
 
 async function analyzeWithGemini(text) {
   const model = genAI.getGenerativeModel({
@@ -219,16 +309,24 @@ async function analyzeWithGemini(text) {
   });
 
   const prompt = `
-    You are auditing a privacy policy. Read the text below and return ONLY a JSON object
-    matching the required schema exactly — no markdown, no commentary, no extra fields.
+    You are extracting structured facts from a privacy policy. Read the text below and
+    return ONLY a JSON object matching the required schema exactly — no markdown, no
+    commentary, no extra fields, and no overall score (that is computed separately).
 
-    Guidance:
-    - "facts" booleans must reflect what the policy text actually states or clearly implies.
-      If something is not mentioned, set it to false rather than guessing true.
-    - "privacyScore" should reflect overall data-handling quality: fewer/less severe
-      practices in "facts" and "rawRedFlags" => higher score.
-    - "rawRedFlags" should be short, specific, human-readable descriptions of concerning
-      clauses (paraphrased, not verbatim quotes).
+    For EACH fact in "facts", set:
+    - "present": true only if the policy text actually states or clearly implies this
+      practice. If it's not mentioned, set present to false rather than guessing true.
+    - "severity": how serious this practice is IN CONTEXT, one of "none" | "low" |
+      "medium" | "high". Use "none" whenever present is false. When present is true,
+      judge severity by scope and control the user has:
+        * "low"    -> optional/limited scope, clear and easy opt-out or opt-in.
+        * "medium" -> meaningful scope, opt-out exists but is default-on or buried.
+        * "high"   -> broad scope, mandatory, no meaningful opt-out, or an especially
+                      sensitive category (e.g. biometrics, precise location combined
+                      with third-party sharing, indefinite retention with no deletion path).
+
+    "rawRedFlags" should be short, specific, human-readable paraphrases of concerning
+    clauses (not verbatim quotes).
 
     Privacy Policy Text:
     ${text}
@@ -244,14 +342,14 @@ async function analyzeWithGemini(text) {
     throw new Error('Gemini returned a non-JSON or malformed response.');
   }
 
-  if (!parsed.facts || !parsed.appName || typeof parsed.privacyScore !== 'number') {
-    throw new Error('Gemini response did not match the expected analysis schema.');
+  if (!validateParsedAnalysis(parsed)) {
+    throw new Error('Gemini response did not match the expected extraction schema.');
   }
 
   return parsed;
 }
 
-// 9. Routes
+// 10. Routes
 
 app.get('/', (req, res) => {
   res.send('PolAI Backend is up and running!');
@@ -299,42 +397,65 @@ app.post('/api/analyze', async (req, res) => {
   }
 
   try {
-    // Check MongoDB Cache First (cache holds facts/summary only, not violations)
+    // Check MongoDB Cache First (cache holds facts/summary only — no score)
     const cachedPolicy = await Policy.findOne({ query: targetQuery.toLowerCase() });
-    if (cachedPolicy) {
+    const cacheIsCurrent = cachedPolicy && cachedPolicy.schemaVersion === ANALYSIS_SCHEMA_VERSION;
+
+    if (cacheIsCurrent) {
       console.log(`⚡ [CACHE HIT] Returning stored audit from MongoDB for: ${targetQuery}`);
+      const objectiveScore = computeObjectiveScore(cachedPolicy.analysis.facts);
       const violations = computeViolations(cachedPolicy.analysis.facts, preferences);
+      const privacyScore = personalizeScore(objectiveScore, violations.length);
       return res.json({
         source: 'cache',
-        data: { ...cachedPolicy.analysis, violations },
+        data: { ...cachedPolicy.analysis, privacyScore, violations },
       });
     }
 
-    console.log(`🌐 [CACHE MISS] Scraping URL: ${targetQuery}`);
+    if (cachedPolicy && !cacheIsCurrent) {
+      console.log(
+        `♻️  Cached entry for "${targetQuery}" is schema v${cachedPolicy.schemaVersion ?? 'unversioned'}, ` +
+        `current is v${ANALYSIS_SCHEMA_VERSION} — re-scanning instead of trusting stale shape.`
+      );
+    } else {
+      console.log(`🌐 [CACHE MISS] Scraping URL: ${targetQuery}`);
+    }
 
     // Perform Live Scrape
     const { text, finalUrl } = await scrapePolicyText(targetQuery);
 
-    console.log(`🤖 Requesting clause analysis from Gemini (${text.length} chars)...`);
+    console.log(`🤖 Requesting clause extraction from Gemini (${text.length} chars)...`);
     const coreAnalysis = await analyzeWithGemini(text);
 
-    // Save the preference-independent core analysis to cache
+    // Save the preference-independent core analysis (facts only, no score) to cache.
+    // Upsert rather than create: if a schema-stale entry already exists for this
+    // query (unique index on `query`), this overwrites it in place — a plain
+    // create() would instead throw a duplicate key error.
     try {
-      await Policy.create({
-        query: targetQuery.toLowerCase(),
-        url: finalUrl,
-        analysis: coreAnalysis,
-      });
-      console.log(`💾 Saved analysis to MongoDB Atlas for: ${targetQuery}`);
+      await Policy.findOneAndUpdate(
+        { query: targetQuery.toLowerCase() },
+        {
+          $set: {
+            url: finalUrl,
+            analysis: coreAnalysis,
+            schemaVersion: ANALYSIS_SCHEMA_VERSION,
+            createdAt: new Date(), // reset the 7-day TTL clock on refresh
+          },
+        },
+        { upsert: true, new: true }
+      );
+      console.log(`💾 Saved analysis to MongoDB Atlas for: ${targetQuery} (schema v${ANALYSIS_SCHEMA_VERSION})`);
     } catch (dbErr) {
       console.error('Failed to save to database cache:', dbErr.message);
     }
 
+    const objectiveScore = computeObjectiveScore(coreAnalysis.facts);
     const violations = computeViolations(coreAnalysis.facts, preferences);
+    const privacyScore = personalizeScore(objectiveScore, violations.length);
 
     return res.json({
       source: 'live',
-      data: { ...coreAnalysis, violations },
+      data: { ...coreAnalysis, privacyScore, violations },
     });
   } catch (error) {
     console.error('Error during live scan:', error.message);
@@ -342,7 +463,7 @@ app.post('/api/analyze', async (req, res) => {
   }
 });
 
-// 10. Start Server
+// 11. Start Server
 app.listen(PORT, () => {
   console.log(`PolAI backend running on port ${PORT}`);
 });
