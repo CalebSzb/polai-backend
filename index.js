@@ -280,7 +280,7 @@ async function scrapePolicyText(rawQuery) {
 // 9. Gemini extraction schema.
 // Gemini extracts FACTS ONLY — presence + contextual severity per fact,
 // a summary, and red flags. It never assigns a numeric score; that's
-// computed deterministically in computeObjectiveScore() above.
+// computed deterministically in computePersonalizedScore() above.
 const FACT_PROPERTIES = FACT_KEYS.reduce((acc, key) => {
   acc[key] = {
     type: 'object',
@@ -432,9 +432,8 @@ app.post('/api/analyze', async (req, res) => {
 
     if (cacheIsCurrent) {
       console.log(`⚡ [CACHE HIT] Returning stored audit from MongoDB for: ${targetQuery}`);
-      const objectiveScore = computeObjectiveScore(cachedPolicy.analysis.facts);
       const violations = computeViolations(cachedPolicy.analysis.facts, preferences);
-      const privacyScore = personalizeScore(objectiveScore, violations.length);
+      const privacyScore = computePersonalizedScore(cachedPolicy.analysis.facts, preferences);
       return res.json({
         source: 'cache',
         data: { ...cachedPolicy.analysis, privacyScore, violations },
@@ -478,9 +477,8 @@ app.post('/api/analyze', async (req, res) => {
       console.error('Failed to save to database cache:', dbErr.message);
     }
 
-    const objectiveScore = computeObjectiveScore(coreAnalysis.facts);
     const violations = computeViolations(coreAnalysis.facts, preferences);
-    const privacyScore = personalizeScore(objectiveScore, violations.length);
+    const privacyScore = computePersonalizedScore(coreAnalysis.facts, preferences);
 
     return res.json({
       source: 'live',
