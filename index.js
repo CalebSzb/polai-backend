@@ -5,6 +5,8 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 const rateLimit = require('express-rate-limit');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
+const { safeGet, assertAllowedUrl } = require('./safeHttp');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
 const app = express();
@@ -26,59 +28,59 @@ const limiter = rateLimit({
 app.use(limiter);
 
 // 3. MongoDB Setup
+// The database is only a cache: if it is unreachable, scans still run.
+mongoose.set('bufferCommands', false); // fail fast instead of hanging 10s
+const dbReady = () => mongoose.connection.readyState === 1;
 const MONGODB_URI = process.env.MONGODB_URI;
 
-if (!MONGODB_URI) {
-  console.error('❌ MongoDB Connection Error: MONGODB_URI environment variable is missing!');
-} else {
+function connectDb() {
+  if (!MONGODB_URI) {
+    console.error('❌ MongoDB Connection Error: MONGODB_URI environment variable is missing!');
+    return;
+  }
   mongoose
     .connect(MONGODB_URI)
-    .then(async () => {
-      console.log('✅ Connected to MongoDB Atlas Cloud Database');
-      await cleanupStaleIndexes();
-    })
+    .then(() => console.log('✅ Connected to MongoDB Atlas Cloud Database'))
     .catch((err) => console.error('❌ MongoDB Connection Error:', err.message));
 }
 
-// Drops any index on the policies collection that isn't defined by the current
-// PolicySchema (e.g. leftover unique indexes from an earlier schema version,
-// like a stray "urlKey" field that no longer exists but still enforces
-// uniqueness on `null`, breaking every insert after the first).
-async function cleanupStaleIndexes() {
-  const expectedIndexNames = new Set(['_id_', 'query_1']);
-  try {
-    const existingIndexes = await Policy.collection.indexes();
-    for (const idx of existingIndexes) {
-      if (!expectedIndexNames.has(idx.name)) {
-        console.warn(`⚠️  Dropping stale index "${idx.name}" not present in current schema...`);
-        await Policy.collection.dropIndex(idx.name);
-        console.log(`🧹 Dropped stale index: ${idx.name}`);
-      }
-    }
-  } catch (err) {
-    console.warn('Index cleanup skipped:', err.message);
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
   }
 }
 
-// Bump this whenever the shape of `analysis` (facts/severity/fields) changes.
-// Cached documents tagged with an older version are treated as a cache MISS
-// rather than being read with assumptions that no longer hold.
-const ANALYSIS_SCHEMA_VERSION = 2;
+let gplayPromise;
+function getGplay() {
+  if (!gplayPromise) {
+    gplayPromise = import('google-play-scraper').then((m) => m.default || m);
+  }
+  return gplayPromise;
+}
 
-// MongoDB Cache Schema
-// NOTE: We only cache the *app-level* facts (preference-independent). Violations
-// and the final score are computed per-request from whichever preferences the
-// caller sends, so a cache hit still reflects that user's current settings
-// instead of whoever scanned the app first.
-const PolicySchema = new mongoose.Schema({
-  query: { type: String, required: true, unique: true },
-  url: String,
-  analysis: Object, // { appName, summary, facts, rawRedFlags } -- no score stored, computed on read
-  schemaVersion: { type: Number, default: ANALYSIS_SCHEMA_VERSION },
-  createdAt: { type: Date, default: Date.now, expires: '7d' }, // 7 days auto-expire
+// Bump this whenever the shape of `analysis` changes. Older records are re-analysed.
+const ANALYSIS_SCHEMA_VERSION = 4; // v4: evidence sentences and effective date
+
+// How long a stored audit is served without even re-downloading the policy.
+// After that the page is re-read, and the AI only runs if its text changed.
+const REFRESH_AFTER_MS = (Number(process.env.REFRESH_DAYS) || 30) * 24 * 60 * 60 * 1000;
+
+// One record per privacy policy, kept permanently. It holds the extracted facts
+// and clauses only: each user's settings are applied when it is read.
+// `aliases` are the inputs that lead to it (app name, App Store id, URL).
+const AuditSchema = new mongoose.Schema({
+  policyKey: { type: String, required: true, unique: true },
+  aliases: { type: [String], index: true },
+  sourceUrl: String,
+  textHash: String,
+  analysis: Object, // { appName, effectiveDate, summary, facts, rawRedFlags }
+  schemaVersion: Number,
+  analyzedAt: Date,
+  checkedAt: Date,
 });
 
-const Policy = mongoose.models.Policy || mongoose.model('Policy', PolicySchema);
+const Audit = mongoose.models.Audit || mongoose.model('Audit', AuditSchema);
 
 // 4. Initialize Gemini AI Client
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
@@ -205,76 +207,349 @@ function computeViolations(facts, preferences) {
 }
 
 
-// 7. Helper: Ensure string is a full valid URL
-function normalizeUrl(input) {
-  let str = input.trim().toLowerCase();
+// 7. Helpers: turn the user's input into the developer's privacy policy text
+const MAX_POLICY_CHARS = 150000; // long policies were being cut off at 30,000
+const USER_AGENTS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  'PolAI/1.0', // some sites (e.g. Instagram) only send readable HTML to non-browsers
+];
 
-  if (str.startsWith('http://') || str.startsWith('https://')) {
-    return str;
-  }
-  if (str.includes('.')) {
-    return `https://${str}`;
-  }
-  return `https://www.${str}.com`;
-}
-
-// 8. Web Scraper Function
-async function scrapePolicyText(rawQuery) {
-  const targetUrl = normalizeUrl(rawQuery);
-  const headers = {
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+function requestHeaders(userAgent) {
+  return {
+    'User-Agent': userAgent,
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.5',
   };
+}
 
-  // Primary Scrape Attempt
-  try {
-    const pageResponse = await axios.get(targetUrl, {
-      headers,
-      timeout: 10000,
-      maxRedirects: 5,
-    });
-    const $ = cheerio.load(pageResponse.data);
+// Guards against analysing a homepage, store listing or error page by mistake.
+function looksLikePolicy(text) {
+  return (
+    text.length >= 800 &&
+    /privacy/i.test(text) &&
+    /personal (data|information)|information (we|that we) collect|we collect|data we process|how we use your|data controller/i.test(text)
+  );
+}
 
-    // If Apple App Store URL, try pulling explicit privacy link from the page
-    if (targetUrl.includes('apps.apple.com')) {
-      const appStorePrivacyLink = $('a[href*="privacy"]').attr('href');
-      if (appStorePrivacyLink && !appStorePrivacyLink.includes('apps.apple.com')) {
-        return await scrapePolicyText(appStorePrivacyLink);
-      }
-    }
+// Extracts readable body text without merging words across HTML block/list tags.
+function extractBodyText(html) {
+  const $ = cheerio.load(html);
+  $('script, style, nav, footer, header, iframe, noscript, svg').remove();
+  $('br').replaceWith(' ');
+  $('p, div, li, h1, h2, h3, h4, h5, h6, tr, td, th, dt, dd, section, article, blockquote').append(' ');
+  return $('body').text().replace(/\s+/g, ' ').trim();
+}
 
-    $('script, style, nav, footer, header, iframe, noscript').remove();
-    const text = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 30000);
-
-    if (text.length >= 200) {
-      return { text, finalUrl: targetUrl };
-    }
-  } catch (err) {
-    console.warn(`Primary scrape failed for ${targetUrl}, attempting fallback privacy route...`);
+// Returns the page's policy text, or null if it can't be read.
+async function fetchPolicyPage(url, userAgent, redirectsLeft = 2) {
+  const response = await safeGet(url, { headers: requestHeaders(userAgent) });
+  const contentType = String(response.headers?.['content-type'] || '').toLowerCase();
+  if (contentType.includes('application/pdf')) {
+    throw new HttpError(422, 'This privacy policy is a PDF document, which cannot be scanned yet.');
   }
 
-  // Fallback Scrape Attempt: Append /privacy safely
-  if (!targetUrl.endsWith('/privacy')) {
-    const cleanUrl = targetUrl.replace(/\/$/, '');
-    const privacyUrl = `${cleanUrl}/privacy`;
+  const resolvedUrl = response.request?.res?.responseUrl || url;
+  const data = response.data;
+  const text = extractBodyText(data);
+  if (looksLikePolicy(text)) {
+    return { text: text.slice(0, MAX_POLICY_CHARS), finalUrl: resolvedUrl };
+  }
 
+  // Some pages (e.g. Google's) redirect with a <meta refresh> tag instead of HTTP.
+  const refresh = String(data).match(/<meta[^>]*URL=([^"'>\s]+)[^>]*http-equiv=["']?refresh/i)
+    || String(data).match(/<meta[^>]*http-equiv=["']?refresh[^>]*URL=([^"'>\s]+)/i);
+  if (refresh && redirectsLeft > 0) {
+    return fetchPolicyPage(new URL(refresh[1], resolvedUrl).href, userAgent, redirectsLeft - 1);
+  }
+  return null;
+}
+
+// App Store listing -> the developer's own privacy policy link (with Play Store fallback).
+async function findDeveloperPolicyUrl(storeUrl) {
+  const { data } = await safeGet(storeUrl, { headers: requestHeaders(USER_AGENTS[0]) });
+  const $ = cheerio.load(data);
+  const links = $('a[href^="http"]').toArray().map((el) => ({ href: $(el).attr('href'), label: $(el).text() }));
+  // Prefer the link Apple labels as the developer's; otherwise any non-Apple privacy link.
+  const match =
+    links.find((l) => /developer.s privacy policy/i.test(l.label)) ||
+    links.find((l) => /privacy/i.test(l.href) && !/\/\/([^/]*\.)?apple\.com\//i.test(l.href));
+  if (match) return match.href;
+
+  // Fallback: try looking up the app on Google Play if the App Store HTML lacks a link.
+  const titleSlug = new URL(storeUrl).pathname.match(/\/app\/([^/]+)\//)?.[1]?.replace(/-/g, ' ');
+  if (titleSlug) {
     try {
-      const pageResponse = await axios.get(privacyUrl, { headers, timeout: 10000 });
-      const $ = cheerio.load(pageResponse.data);
-      $('script, style, nav, footer, header, iframe, noscript').remove();
-      const text = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 30000);
-
-      if (text.length >= 200) {
-        return { text, finalUrl: privacyUrl };
+      const gplay = await getGplay();
+      const hits = await gplay.search({ term: titleSlug, num: 1 });
+      if (hits?.[0]?.appId) {
+        const details = await gplay.app({ appId: hits[0].appId });
+        if (details?.privacyPolicy) return details.privacyPolicy;
       }
     } catch (err) {
-      console.warn(`Fallback privacy path failed for ${privacyUrl}`);
+      console.warn(`Play Store fallback failed for ${titleSlug}: ${err.message}`);
     }
   }
+  throw new HttpError(404, 'This App Store listing has no developer privacy policy link.');
+}
 
-  throw new Error('Unable to extract sufficient policy text from this link or domain.');
+// Play Store listing -> developer's privacy policy link.
+async function findPlayStorePolicyUrl(storeUrl) {
+  const appId = new URL(storeUrl).searchParams.get('id');
+  if (!appId) {
+    throw new HttpError(400, 'Invalid Google Play Store app link.');
+  }
+  try {
+    const gplay = await getGplay();
+    const details = await gplay.app({ appId });
+    if (!details?.privacyPolicy) {
+      throw new HttpError(404, 'This Play Store listing has no developer privacy policy link.');
+    }
+    return details.privacyPolicy;
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw new HttpError(404, `Could not load Google Play Store listing for "${appId}".`);
+  }
+}
+
+// A stable form of a URL: no scheme, "www.", tracking parameters or trailing slash.
+function canonicalUrl(raw) {
+  const url = new URL(raw);
+  [...url.searchParams.keys()]
+    .filter((k) => k === 'uo' || k.startsWith('utm_'))
+    .forEach((k) => url.searchParams.delete(k));
+  const host = url.hostname.replace(/^www\./, '');
+  return `${host}${url.pathname.replace(/\/+$/, '')}${url.search}`;
+}
+
+// What the user typed -> { alias, url } or { alias, name }.
+function parseInput(rawQuery) {
+  const input = rawQuery.trim();
+  const isUrl = /^https?:\/\//i.test(input);
+  if (!isUrl && (/\s/.test(input) || !input.includes('.'))) {
+    return { alias: `name:${input.toLowerCase().replace(/\s+/g, ' ')}`, name: input };
+  }
+  const url = isUrl ? input : `https://${input}`; // keep the case: paths can be case-sensitive
+  assertAllowedUrl(url);
+  const parsed = new URL(url);
+  const appId = parsed.hostname === 'apps.apple.com' && url.match(/\/id(\d+)/);
+  if (appId) return { alias: `appstore:${appId[1]}`, url };
+  const playId = parsed.hostname === 'play.google.com' && parsed.searchParams.get('id');
+  if (playId) return { alias: `playstore:${playId}`, url };
+  return { alias: `url:${canonicalUrl(url)}`, url };
+}
+
+// A plain app name: look it up on iTunes first, falling back to Google Play.
+async function findStoreUrl(name) {
+  try {
+    const { data } = await axios.get('https://itunes.apple.com/search', {
+      params: { term: name, entity: 'software', limit: 1 },
+      timeout: 5000,
+    });
+    if (data.results?.length) return data.results[0].trackViewUrl;
+  } catch (err) {
+    console.warn(`iTunes lookup failed for "${name}": ${err.message}`);
+  }
+
+  try {
+    const gplay = await getGplay();
+    const hits = await gplay.search({ term: name, num: 1 });
+    if (hits?.length && hits[0].url) return hits[0].url;
+  } catch (err) {
+    console.warn(`Google Play lookup failed for "${name}": ${err.message}`);
+  }
+
+  throw new HttpError(404, `No app found called "${name}".`);
+}
+
+// Inspects a homepage for explicit privacy policy links when common paths fail.
+async function findPrivacyLinksOnPage(url) {
+  try {
+    const { data } = await safeGet(url, { headers: requestHeaders(USER_AGENTS[0]) });
+    const $ = cheerio.load(data);
+    const links = $('a[href]')
+      .toArray()
+      .map((el) => {
+        const href = $(el).attr('href');
+        const label = $(el).text().trim();
+        try {
+          const abs = new URL(href, url).href;
+          return { href: abs, label };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+
+    const exact = links.filter(
+      (l) => /^https?:/i.test(l.href) && (/privacy/i.test(l.label) || /privacy/i.test(l.href))
+    );
+    return [...new Set(exact.map((l) => l.href))].slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+// The page(s) that may hold the policy for a URL.
+async function resolvePolicyUrls(url) {
+  const { hostname, pathname, origin } = new URL(url);
+  if (hostname === 'apps.apple.com') return [await findDeveloperPolicyUrl(url)];
+  if (hostname === 'play.google.com') return [await findPlayStorePolicyUrl(url)];
+
+  // A bare domain is a homepage, so try common privacy policy paths first.
+  if (pathname === '/') {
+    return [
+      `${origin}/privacy`,
+      `${origin}/privacy-policy`,
+      `${origin}/legal/privacy`,
+      `${origin}/legal/privacy-policy`,
+      url,
+    ];
+  }
+  return [url];
+}
+
+// 8. Web Scraper Function
+async function scrapePolicyText(urls) {
+  let lastError = null;
+  const tried = new Set();
+
+  const tryUrls = async (candidates) => {
+    for (const url of candidates) {
+      if (tried.has(url)) continue;
+      tried.add(url);
+      for (const userAgent of USER_AGENTS) {
+        try {
+          const page = await fetchPolicyPage(url, userAgent);
+          if (page) return page;
+        } catch (err) {
+          lastError = err;
+          console.warn(`Scrape failed for ${url}: ${err.message}`);
+          if (err instanceof HttpError && err.statusCode === 422) throw err;
+        }
+      }
+    }
+    return null;
+  };
+
+  const direct = await tryUrls(urls);
+  if (direct) return direct;
+
+  // Last resort for bare homepages: follow privacy links found on the homepage itself.
+  const homepage = urls.find((u) => {
+    try {
+      return new URL(u).pathname === '/';
+    } catch {
+      return false;
+    }
+  });
+  if (homepage) {
+    const discovered = await findPrivacyLinksOnPage(homepage);
+    const fromLinks = await tryUrls(discovered);
+    if (fromLinks) return fromLinks;
+  }
+
+  if (lastError instanceof HttpError) throw lastError;
+  throw new HttpError(422, "Couldn't read this app's privacy policy. Try pasting a direct link to the policy page.");
+}
+
+// 8b. Stored audits. Every database problem is logged and treated as "not stored".
+async function findAudit(filter) {
+  if (!dbReady()) return null;
+  try {
+    return await Audit.findOne(filter).lean();
+  } catch (err) {
+    console.error('Cache read failed:', err.message);
+    return null;
+  }
+}
+
+async function saveAudit(policyKey, fields, aliases) {
+  if (!dbReady()) return;
+  try {
+    await Audit.updateOne(
+      { policyKey },
+      { $set: fields, $addToSet: { aliases: { $each: aliases } } },
+      { upsert: true }
+    );
+  } catch (err) {
+    console.error('Failed to save to database cache:', err.message);
+  }
+}
+
+const isCurrent = (audit) => audit?.schemaVersion === ANALYSIS_SCHEMA_VERSION;
+const isFresh = (audit) => isCurrent(audit) && Date.now() - new Date(audit.checkedAt) < REFRESH_AFTER_MS;
+
+const inFlightScans = new Map();
+
+// Returns { audit, source }. `source` is 'cache' when the AI was not needed.
+async function getAudit(rawQuery) {
+  const input = parseInput(rawQuery);
+  const existing = inFlightScans.get(input.alias);
+  if (existing) return existing;
+
+  const task = runGetAudit(input).finally(() => inFlightScans.delete(input.alias));
+  inFlightScans.set(input.alias, task);
+  return task;
+}
+
+async function runGetAudit(input) {
+  const aliases = [input.alias];
+
+  // 1. Seen this exact app/URL recently: no network, no AI.
+  let stored = await findAudit({ aliases: input.alias });
+  if (isFresh(stored)) return { audit: stored, source: 'cache' };
+
+  try {
+    let url = input.url;
+    if (!url) {
+      url = await findStoreUrl(input.name);
+      aliases.push(parseInput(url).alias);
+      stored = stored || (await findAudit({ aliases: aliases[1] }));
+      if (isFresh(stored)) {
+        await saveAudit(stored.policyKey, {}, aliases);
+        return { audit: stored, source: 'cache' };
+      }
+    }
+
+    // 2. A different route to a policy we already hold (e.g. another app by the same company).
+    const urls = await resolvePolicyUrls(url);
+    stored = stored || (await findAudit({ policyKey: { $in: urls.map(canonicalUrl) } }));
+    if (isFresh(stored)) {
+      await saveAudit(stored.policyKey, {}, aliases);
+      return { audit: stored, source: 'cache' };
+    }
+
+    // 3. Read the page. Unchanged text means the stored clauses still apply.
+    const { text, finalUrl } = await scrapePolicyText(urls);
+    const policyKey = canonicalUrl(finalUrl);
+    const textHash = crypto.createHash('sha256').update(text).digest('hex');
+    stored = (await findAudit({ policyKey })) || stored;
+    const now = new Date();
+
+    if (isCurrent(stored) && stored.textHash === textHash) {
+      await saveAudit(policyKey, { checkedAt: now }, aliases);
+      return { audit: stored, source: 'cache' };
+    }
+
+    console.log(`🤖 Requesting clause extraction from Gemini (${text.length} chars)...`);
+    const audit = {
+      sourceUrl: finalUrl,
+      textHash,
+      analysis: await analyzeWithGemini(text),
+      schemaVersion: ANALYSIS_SCHEMA_VERSION,
+      analyzedAt: now,
+      checkedAt: now,
+    };
+    await saveAudit(policyKey, audit, aliases);
+    return { audit, source: 'live' };
+  } catch (err) {
+    // A refresh that fails shouldn't take away an audit we already have.
+    if (isCurrent(stored)) {
+      console.warn(`Refresh failed, serving stored audit: ${err.message}`);
+      return { audit: stored, source: 'cache' };
+    }
+    throw err;
+  }
 }
 
 // 9. Gemini extraction schema.
@@ -287,8 +562,9 @@ const FACT_PROPERTIES = FACT_KEYS.reduce((acc, key) => {
     properties: {
       present: { type: 'boolean' },
       severity: { type: 'string', enum: SEVERITY_LEVELS },
+      evidence: { type: 'string' },
     },
-    required: ['present', 'severity'],
+    required: ['present', 'severity', 'evidence'],
   };
   return acc;
 }, {});
@@ -297,6 +573,7 @@ const ANALYSIS_SCHEMA = {
   type: 'object',
   properties: {
     appName: { type: 'string' },
+    effectiveDate: { type: 'string' },
     summary: { type: 'string' },
     facts: {
       type: 'object',
@@ -309,7 +586,7 @@ const ANALYSIS_SCHEMA = {
       description: 'Short, specific paraphrases of concerning clauses found in the text.',
     },
   },
-  required: ['appName', 'summary', 'facts', 'rawRedFlags'],
+  required: ['appName', 'effectiveDate', 'summary', 'facts', 'rawRedFlags'],
 };
 
 function validateParsedAnalysis(parsed) {
@@ -329,6 +606,10 @@ function validateParsedAnalysis(parsed) {
 }
 
 async function analyzeWithGemini(text) {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new HttpError(503, 'AI analysis service is not configured.');
+  }
+
   const model = genAI.getGenerativeModel({
     model: 'gemini-3.5-flash-lite',
     generationConfig: {
@@ -354,6 +635,12 @@ async function analyzeWithGemini(text) {
                       sensitive category (e.g. biometrics, precise location combined
                       with third-party sharing, indefinite retention with no deletion path).
 
+    - "evidence": when present is true, copy the ONE sentence from the policy that best
+      shows it, character for character (max 400 characters). Otherwise "".
+
+    "effectiveDate": the policy's effective or last-updated date exactly as written
+    in the text, or "" if there is none.
+
     "rawRedFlags" should be short, specific, human-readable paraphrases of concerning
     clauses (not verbatim quotes).
 
@@ -375,7 +662,28 @@ async function analyzeWithGemini(text) {
     throw new Error('Gemini response did not match the expected extraction schema.');
   }
 
-  return parsed;
+  return keepOnlyRealQuotes(parsed, text);
+}
+
+// Never show a "quote" the model made up: it must really appear in the policy.
+function keepOnlyRealQuotes(analysis, text) {
+  const simplify = (v) =>
+    String(v || '')
+      .toLowerCase()
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201c\u201d]/g, '"')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^["']+|["'.]+$/g, '');
+  const haystack = simplify(text);
+  const isReal = (quote) => simplify(quote).length > 0 && haystack.includes(simplify(quote));
+
+  for (const key of FACT_KEYS) {
+    const entry = analysis.facts[key];
+    entry.evidence = entry.present && isReal(entry.evidence) ? entry.evidence.trim().slice(0, 600) : '';
+  }
+  analysis.effectiveDate = isReal(analysis.effectiveDate) ? analysis.effectiveDate.trim() : '';
+  return analysis;
 }
 
 // 10. Routes
@@ -384,113 +692,126 @@ app.get('/', (req, res) => {
   res.send('PolAI Backend is up and running!');
 });
 
-// Live iTunes App Search Endpoint
+// Quick diagnosis: which dependencies are configured/connected (no secrets)
+app.get('/health', (req, res) => {
+  res.json({ database: dbReady(), geminiKeySet: Boolean(process.env.GEMINI_API_KEY) });
+});
+
+// Live App Search Endpoint (iTunes primary, Google Play fallback for Android-only apps)
 app.get('/api/search', async (req, res) => {
   const { q } = req.query;
-  if (!q || q.trim().length === 0) {
+  if (!q || !String(q).trim()) {
     return res.json([]);
   }
+  const term = String(q).trim();
 
+  let suggestions = [];
   try {
     const response = await axios.get('https://itunes.apple.com/search', {
       params: {
-        term: q,
+        term,
         entity: 'software',
         limit: 5,
       },
       timeout: 5000,
     });
 
-    const suggestions = (response.data.results || []).map((app) => ({
-      id: app.trackId,
-      name: app.trackName,
-      developer: app.sellerName,
-      icon: app.artworkUrl100,
-      privacyUrl: app.trackViewUrl,
+    suggestions = (response.data.results || []).map((item) => ({
+      id: item.trackId,
+      name: item.trackName,
+      developer: item.sellerName,
+      icon: item.artworkUrl100,
+      privacyUrl: item.trackViewUrl,
     }));
-
-    return res.json(suggestions);
   } catch (err) {
-    console.error('iTunes search suggestions error:', err.message);
-    return res.status(500).json({ error: 'Failed to fetch search suggestions.' });
+    console.warn('iTunes search suggestions error:', err.message);
   }
+
+  if (suggestions.length < 3) {
+    try {
+      const gplay = await getGplay();
+      const playHits = await gplay.search({ term, num: 5 });
+      const seen = new Set(suggestions.map((s) => s.name.toLowerCase()));
+      for (const hit of playHits || []) {
+        if (!hit.title || seen.has(hit.title.toLowerCase())) continue;
+        seen.add(hit.title.toLowerCase());
+        suggestions.push({
+          id: hit.appId,
+          name: hit.title,
+          developer: hit.developer,
+          icon: hit.icon,
+          privacyUrl: hit.url,
+        });
+        if (suggestions.length >= 5) break;
+      }
+    } catch (err) {
+      console.warn('Google Play search suggestions error:', err.message);
+    }
+  }
+
+  return res.json(suggestions);
+});
+
+// Scans that need the AI (or fail) are limited more tightly than anything else.
+// Answers served from the database don't count.
+const scanLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  requestWasSuccessful: (req, res) => res.locals.fromCache === true,
+  message: { error: 'Too many new scans. Please wait a few minutes.' },
 });
 
 // Main Privacy Policy Scan & Analysis Endpoint
-app.post('/api/analyze', async (req, res) => {
-  const { url, query, preferences } = req.body;
-  const targetQuery = (query || url || '').trim();
+app.post('/api/analyze', scanLimiter, async (req, res) => {
+  const { url, query, preferences } = req.body || {};
+  const targetQuery = String(query || url || '').trim();
 
-  if (!targetQuery) {
+  if (!targetQuery || targetQuery.length > 2000) {
     return res.status(400).json({ error: 'Please provide a URL or search query.' });
   }
 
   try {
-    // Check MongoDB Cache First (cache holds facts/summary only — no score)
-    const cachedPolicy = await Policy.findOne({ query: targetQuery.toLowerCase() });
-    const cacheIsCurrent = cachedPolicy && cachedPolicy.schemaVersion === ANALYSIS_SCHEMA_VERSION;
-
-    if (cacheIsCurrent) {
-      console.log(`⚡ [CACHE HIT] Returning stored audit from MongoDB for: ${targetQuery}`);
-      const violations = computeViolations(cachedPolicy.analysis.facts, preferences);
-      const privacyScore = computePersonalizedScore(cachedPolicy.analysis.facts, preferences);
-      return res.json({
-        source: 'cache',
-        data: { ...cachedPolicy.analysis, privacyScore, violations },
-      });
-    }
-
-    if (cachedPolicy && !cacheIsCurrent) {
-      console.log(
-        `♻️  Cached entry for "${targetQuery}" is schema v${cachedPolicy.schemaVersion ?? 'unversioned'}, ` +
-        `current is v${ANALYSIS_SCHEMA_VERSION} — re-scanning instead of trusting stale shape.`
-      );
-    } else {
-      console.log(`🌐 [CACHE MISS] Scraping URL: ${targetQuery}`);
-    }
-
-    // Perform Live Scrape
-    const { text, finalUrl } = await scrapePolicyText(targetQuery);
-
-    console.log(`🤖 Requesting clause extraction from Gemini (${text.length} chars)...`);
-    const coreAnalysis = await analyzeWithGemini(text);
-
-    // Save the preference-independent core analysis (facts only, no score) to cache.
-    // Upsert rather than create: if a schema-stale entry already exists for this
-    // query (unique index on `query`), this overwrites it in place — a plain
-    // create() would instead throw a duplicate key error.
-    try {
-      await Policy.findOneAndUpdate(
-        { query: targetQuery.toLowerCase() },
-        {
-          $set: {
-            url: finalUrl,
-            analysis: coreAnalysis,
-            schemaVersion: ANALYSIS_SCHEMA_VERSION,
-            createdAt: new Date(), // reset the 7-day TTL clock on refresh
-          },
-        },
-        { upsert: true, returnDocument: 'after' }
-      );
-      console.log(`💾 Saved analysis to MongoDB Atlas for: ${targetQuery} (schema v${ANALYSIS_SCHEMA_VERSION})`);
-    } catch (dbErr) {
-      console.error('Failed to save to database cache:', dbErr.message);
-    }
-
-    const violations = computeViolations(coreAnalysis.facts, preferences);
-    const privacyScore = computePersonalizedScore(coreAnalysis.facts, preferences);
+    const { audit, source } = await getAudit(targetQuery);
+    res.locals.fromCache = source === 'cache';
+    const { facts } = audit.analysis;
 
     return res.json({
-      source: 'live',
-      data: { ...coreAnalysis, privacyScore, violations },
+      source,
+      data: {
+        ...audit.analysis,
+        sourceUrl: audit.sourceUrl,
+        textHash: audit.textHash,
+        analyzedAt: audit.analyzedAt,
+        privacyScore: computePersonalizedScore(facts, preferences),
+        violations: computeViolations(facts, preferences), // strings: older app builds rely on this
+      },
     });
   } catch (error) {
-    console.error('Error during live scan:', error.message);
-    return res.status(500).json({ error: error.message || 'An error occurred during analysis.' });
+    console.error('Error during scan:', error.message);
+    const status = Number.isInteger(error.statusCode) ? error.statusCode : 500;
+    return res.status(status).json({ error: error.message || 'An error occurred during analysis.' });
   }
 });
 
 // 11. Start Server
-app.listen(PORT, () => {
-  console.log(`PolAI backend running on port ${PORT}`);
-});
+if (require.main === module) {
+  connectDb();
+  app.listen(PORT, () => {
+    console.log(`PolAI backend running on port ${PORT}`);
+  });
+}
+
+module.exports = {
+  app,
+  computePersonalizedScore,
+  computeViolations,
+  looksLikePolicy,
+  extractBodyText,
+  canonicalUrl,
+  parseInput,
+  keepOnlyRealQuotes,
+  validateParsedAnalysis,
+};
