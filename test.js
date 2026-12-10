@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  ANALYSIS_SCHEMA_VERSION,
   computePersonalizedScore,
   computeViolations,
   looksLikePolicy,
@@ -9,6 +10,9 @@ const {
   parseInput,
   keepOnlyRealQuotes,
   validateParsedAnalysis,
+  buildAuditUpdate,
+  createAuditService,
+  formatAuditResponse,
 } = require('./index');
 const { assertAllowedUrl, isPublicAddress } = require('./safeHttp');
 
@@ -158,4 +162,210 @@ test('keepOnlyRealQuotes preserves real evidence and clears hallucinated quotes'
     'We may share your personal data with advertising partners.'
   );
   assert.equal(cleaned.facts.tracksLocation.evidence, '');
+});
+
+test('buildAuditUpdate omits empty $set on alias-only updates and deduplicates aliases', () => {
+  const aliasOnly = buildAuditUpdate(null, ['name:demo', 'appstore:1', 'name:demo', '']);
+  assert.equal(aliasOnly.hasFields, false);
+  assert.deepEqual(aliasOnly.update, {
+    $addToSet: { aliases: { $each: ['name:demo', 'appstore:1'] } },
+  });
+
+  const withFields = buildAuditUpdate({ checkedAt: new Date('2026-01-01T00:00:00Z') }, ['name:demo']);
+  assert.equal(withFields.hasFields, true);
+  assert.ok(withFields.update.$set);
+  assert.deepEqual(withFields.update.$addToSet, { aliases: { $each: ['name:demo'] } });
+});
+
+function createMemoryStore(initialDocs = []) {
+  const docs = new Map(initialDocs.map((d) => [d.policyKey, structuredClone(d)]));
+
+  return {
+    docs,
+    async findAudit(filter) {
+      for (const doc of docs.values()) {
+        if (filter.aliases && doc.aliases?.includes(filter.aliases)) return structuredClone(doc);
+        if (filter.policyKey?.$in && filter.policyKey.$in.includes(doc.policyKey)) return structuredClone(doc);
+        if (typeof filter.policyKey === 'string' && doc.policyKey === filter.policyKey) return structuredClone(doc);
+      }
+      return null;
+    },
+    async saveAudit(policyKey, fields, aliases) {
+      const { update, hasFields } = buildAuditUpdate(fields, aliases);
+      assert.equal('$set' in update && Object.keys(update.$set).length === 0, false);
+      const existing = docs.get(policyKey);
+      if (!existing && !hasFields) return;
+      const next = existing ? structuredClone(existing) : { policyKey, aliases: [] };
+      if (hasFields) Object.assign(next, structuredClone(update.$set));
+      if (update.$addToSet?.aliases?.$each) {
+        next.aliases = [...new Set([...(next.aliases || []), ...update.$addToSet.aliases.$each])];
+      }
+      docs.set(policyKey, next);
+    },
+  };
+}
+
+test('stores scraped clauses once and reapplies each user settings without re-fetching or calling AI', async () => {
+  const store = createMemoryStore();
+  let scrapeCalls = 0;
+  let aiCalls = 0;
+
+  const service = createAuditService({
+    findAudit: store.findAudit,
+    saveAudit: store.saveAudit,
+    findStoreUrl: async () => 'https://apps.apple.com/us/app/demo/id999?uo=4',
+    resolvePolicyUrls: async (u) => (u.includes('apps.apple.com') ? ['https://demo.example.com/privacy'] : [u]),
+    scrapePolicyText: async () => {
+      scrapeCalls += 1;
+      return { text: 'Demo Privacy Policy text v1', finalUrl: 'https://demo.example.com/privacy' };
+    },
+    analyzeWithGemini: async () => {
+      aiCalls += 1;
+      return {
+        appName: 'Demo',
+        effectiveDate: 'Jan 1, 2026',
+        summary: 'Collects location and clipboard.',
+        facts: makeFacts({
+          tracksLocation: { present: true, severity: 'high', evidence: 'Tracks GPS.' },
+          readsClipboard: { present: true, severity: 'medium', evidence: 'Reads clipboard.' },
+        }),
+        rawRedFlags: ['Tracks GPS', 'Reads clipboard'],
+      };
+    },
+    now: () => new Date('2026-12-01T00:00:00Z'),
+  });
+
+  // First user scans by App Store link with clipboard blocked
+  const first = await service.getAudit('https://apps.apple.com/us/app/demo/id999?uo=4');
+  assert.equal(first.source, 'live');
+  assert.equal(scrapeCalls, 1);
+  assert.equal(aiCalls, 1);
+
+  const userAResponse = formatAuditResponse(first.audit, first.source, {
+    blockLocationTracking: true,
+    blockClipboardAccess: true,
+  });
+  assert.equal(userAResponse.data.violations.length, 2);
+
+  // Second user searches by app name with different preferences: no scrape, no AI
+  const second = await service.getAudit('Demo');
+  assert.equal(second.source, 'cache');
+  assert.equal(scrapeCalls, 1);
+  assert.equal(aiCalls, 1);
+
+  const userBResponse = formatAuditResponse(second.audit, second.source, {
+    blockLocationTracking: true,
+    blockClipboardAccess: false,
+  });
+  assert.equal(userBResponse.data.violations.length, 1);
+  assert.ok(userBResponse.data.privacyScore > userAResponse.data.privacyScore);
+
+  // Third scan by app name hits Step 1 directly with alias saved
+  const savedDoc = store.docs.get('demo.example.com/privacy');
+  assert.ok(savedDoc.aliases.includes('name:demo'));
+  assert.ok(savedDoc.aliases.includes('appstore:999'));
+  assert.ok(savedDoc.aliases.includes('url:demo.example.com/privacy'));
+});
+
+test('stale refresh with unchanged textHash reuses clauses without calling AI even across URL redirects', async () => {
+  const crypto = require('crypto');
+  const policyText = 'Unchanged Demo Privacy Policy text';
+  const textHash = crypto.createHash('sha256').update(policyText).digest('hex');
+
+  const store = createMemoryStore([
+    {
+      policyKey: 'old.example.com/privacy',
+      aliases: ['name:demo'],
+      sourceUrl: 'https://old.example.com/privacy',
+      textHash,
+      schemaVersion: ANALYSIS_SCHEMA_VERSION,
+      analyzedAt: new Date('2026-01-01T00:00:00Z'),
+      checkedAt: new Date('2026-01-01T00:00:00Z'),
+      analysis: {
+        appName: 'Demo',
+        effectiveDate: '',
+        summary: 'Stored summary',
+        facts: makeFacts({ sellsOrSharesData: { present: true, severity: 'high', evidence: 'Sells data.' } }),
+        rawRedFlags: ['Sells data'],
+      },
+    },
+  ]);
+
+  let aiCalls = 0;
+  const service = createAuditService({
+    findAudit: store.findAudit,
+    saveAudit: store.saveAudit,
+    findStoreUrl: async () => 'https://apps.apple.com/us/app/demo/id555',
+    resolvePolicyUrls: async () => ['https://old.example.com/privacy'],
+    scrapePolicyText: async () => ({
+      text: policyText,
+      finalUrl: 'https://new.example.com/privacy',
+    }),
+    analyzeWithGemini: async () => {
+      aiCalls += 1;
+      throw new Error('Should not invoke AI when textHash is unchanged');
+    },
+    now: () => new Date('2026-12-01T00:00:00Z'),
+  });
+
+  const refreshed = await service.getAudit('Demo');
+  assert.equal(refreshed.source, 'cache');
+  assert.equal(aiCalls, 0);
+  const carried = store.docs.get('new.example.com/privacy');
+  assert.ok(carried.analysis);
+  assert.equal(carried.schemaVersion, ANALYSIS_SCHEMA_VERSION);
+  assert.equal(carried.sourceUrl, 'https://new.example.com/privacy');
+});
+
+test('stale alias record does not mask a fresh audit stored under store alias', async () => {
+  const freshAnalysis = {
+    appName: 'Demo',
+    effectiveDate: '',
+    summary: 'Fresh summary',
+    facts: makeFacts(),
+    rawRedFlags: [],
+  };
+  const store = createMemoryStore([
+    {
+      policyKey: 'stale.example.com/privacy',
+      aliases: ['name:demo'],
+      textHash: 'old',
+      schemaVersion: ANALYSIS_SCHEMA_VERSION - 1,
+      checkedAt: new Date('2026-01-01T00:00:00Z'),
+      analysis: freshAnalysis,
+    },
+    {
+      policyKey: 'fresh.example.com/privacy',
+      aliases: ['appstore:777'],
+      textHash: 'new',
+      schemaVersion: ANALYSIS_SCHEMA_VERSION,
+      analyzedAt: new Date('2026-11-28T00:00:00Z'),
+      checkedAt: new Date('2026-11-28T00:00:00Z'),
+      analysis: freshAnalysis,
+    },
+  ]);
+
+  let scrapeCalls = 0;
+  const service = createAuditService({
+    findAudit: store.findAudit,
+    saveAudit: store.saveAudit,
+    findStoreUrl: async () => 'https://apps.apple.com/us/app/demo/id777',
+    resolvePolicyUrls: async () => {
+      throw new Error('Should hit fresh store alias cache before resolving URLs');
+    },
+    scrapePolicyText: async () => {
+      scrapeCalls += 1;
+      throw new Error('Should not scrape');
+    },
+    analyzeWithGemini: async () => {
+      throw new Error('Should not call AI');
+    },
+    now: () => new Date('2026-12-01T00:00:00Z'),
+  });
+
+  const res = await service.getAudit('Demo');
+  assert.equal(res.source, 'cache');
+  assert.equal(scrapeCalls, 0);
+  assert.equal(res.audit.policyKey, 'fresh.example.com/privacy');
+  assert.ok(store.docs.get('fresh.example.com/privacy').aliases.includes('name:demo'));
 });

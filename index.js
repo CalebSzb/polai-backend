@@ -176,13 +176,23 @@ const DEFAULT_PREFERENCES = {
 // ever raise your score, never lower it, and a given app's "care about
 // everything" score is always the same number regardless of how you got
 // there.
+function normalizePreferences(preferences) {
+  return preferences &&
+    typeof preferences === 'object' &&
+    !Array.isArray(preferences) &&
+    Object.keys(preferences).length > 0
+    ? preferences
+    : DEFAULT_PREFERENCES;
+}
+
 function computePersonalizedScore(facts, preferences) {
-  const activePrefs = preferences && Object.keys(preferences).length ? preferences : DEFAULT_PREFERENCES;
+  const activePrefs = normalizePreferences(preferences);
   let weightedDeduction = 0;
 
   for (const [prefKey, { factKey }] of Object.entries(PREFERENCE_TO_FACT)) {
     if (activePrefs[prefKey] !== true) continue; // user doesn't care about this boundary -> ignore it
-    const severity = facts?.[factKey]?.severity || 'none';
+    const entry = facts?.[factKey];
+    const severity = entry?.present === false ? 'none' : (entry?.severity || 'none');
     const multiplier = SEVERITY_MULTIPLIERS[severity] ?? 0;
     weightedDeduction += (FACT_WEIGHTS[factKey] || 0) * multiplier;
   }
@@ -193,7 +203,7 @@ function computePersonalizedScore(facts, preferences) {
 
 function computeViolations(facts, preferences) {
   if (!facts) return [];
-  const activePrefs = preferences && Object.keys(preferences).length ? preferences : DEFAULT_PREFERENCES;
+  const activePrefs = normalizePreferences(preferences);
   const violations = [];
 
   for (const [prefKey, { factKey, message }] of Object.entries(PREFERENCE_TO_FACT)) {
@@ -463,93 +473,155 @@ async function findAudit(filter) {
   }
 }
 
+function buildAuditUpdate(fields, aliases) {
+  const update = {};
+  const hasFields = Boolean(fields && typeof fields === 'object' && Object.keys(fields).length > 0);
+  if (hasFields) {
+    update.$set = fields;
+  }
+  const uniqueAliases = [...new Set((aliases || []).filter(Boolean))];
+  if (uniqueAliases.length > 0) {
+    update.$addToSet = { aliases: { $each: uniqueAliases } };
+  }
+  return { update, hasFields };
+}
+
 async function saveAudit(policyKey, fields, aliases) {
   if (!dbReady()) return;
   try {
-    await Audit.updateOne(
-      { policyKey },
-      { $set: fields, $addToSet: { aliases: { $each: aliases } } },
-      { upsert: true }
-    );
+    const { update, hasFields } = buildAuditUpdate(fields, aliases);
+    if (Object.keys(update).length === 0) return;
+
+    await Audit.updateOne({ policyKey }, update, { upsert: hasFields });
   } catch (err) {
     console.error('Failed to save to database cache:', err.message);
   }
 }
 
-const isCurrent = (audit) => audit?.schemaVersion === ANALYSIS_SCHEMA_VERSION;
-const isFresh = (audit) => isCurrent(audit) && Date.now() - new Date(audit.checkedAt) < REFRESH_AFTER_MS;
+const isCurrent = (audit) =>
+  audit?.schemaVersion === ANALYSIS_SCHEMA_VERSION && Boolean(audit?.analysis?.facts);
+const isFresh = (audit, nowMs = Date.now()) =>
+  isCurrent(audit) && nowMs - new Date(audit.checkedAt).getTime() < REFRESH_AFTER_MS;
 
-const inFlightScans = new Map();
+function createAuditService(overrides = {}) {
+  const inFlightScans = new Map();
+  const deps = {
+    findAudit,
+    saveAudit,
+    findStoreUrl,
+    resolvePolicyUrls,
+    scrapePolicyText,
+    analyzeWithGemini,
+    now: () => new Date(),
+    ...overrides,
+  };
 
-// Returns { audit, source }. `source` is 'cache' when the AI was not needed.
-async function getAudit(rawQuery) {
-  const input = parseInput(rawQuery);
-  const existing = inFlightScans.get(input.alias);
-  if (existing) return existing;
+  async function run(input) {
+    const aliases = [input.alias];
+    const nowMs = deps.now().getTime();
 
-  const task = runGetAudit(input).finally(() => inFlightScans.delete(input.alias));
-  inFlightScans.set(input.alias, task);
-  return task;
-}
+    // 1. Seen this exact app/URL recently: no network, no AI.
+    let stored = await deps.findAudit({ aliases: input.alias });
+    if (isFresh(stored, nowMs)) return { audit: stored, source: 'cache' };
+    let fallback = isCurrent(stored) ? stored : null;
 
-async function runGetAudit(input) {
-  const aliases = [input.alias];
+    try {
+      let url = input.url;
+      if (!url) {
+        url = await deps.findStoreUrl(input.name);
+        aliases.push(parseInput(url).alias);
+        const byStore = await deps.findAudit({ aliases: aliases[1] });
+        if (byStore) {
+          stored = byStore;
+          if (isCurrent(byStore)) fallback = byStore;
+        }
+        if (isFresh(stored, nowMs)) {
+          await deps.saveAudit(stored.policyKey, null, aliases);
+          return { audit: stored, source: 'cache' };
+        }
+      }
 
-  // 1. Seen this exact app/URL recently: no network, no AI.
-  let stored = await findAudit({ aliases: input.alias });
-  if (isFresh(stored)) return { audit: stored, source: 'cache' };
-
-  try {
-    let url = input.url;
-    if (!url) {
-      url = await findStoreUrl(input.name);
-      aliases.push(parseInput(url).alias);
-      stored = stored || (await findAudit({ aliases: aliases[1] }));
-      if (isFresh(stored)) {
-        await saveAudit(stored.policyKey, {}, aliases);
+      // 2. A different route to a policy we already hold (e.g. another app by the same company).
+      const urls = await deps.resolvePolicyUrls(url);
+      const byUrl = await deps.findAudit({ policyKey: { $in: urls.map(canonicalUrl) } });
+      if (byUrl) {
+        stored = byUrl;
+        if (isCurrent(byUrl)) fallback = byUrl;
+      }
+      if (isFresh(stored, nowMs)) {
+        await deps.saveAudit(stored.policyKey, null, aliases);
         return { audit: stored, source: 'cache' };
       }
-    }
 
-    // 2. A different route to a policy we already hold (e.g. another app by the same company).
-    const urls = await resolvePolicyUrls(url);
-    stored = stored || (await findAudit({ policyKey: { $in: urls.map(canonicalUrl) } }));
-    if (isFresh(stored)) {
-      await saveAudit(stored.policyKey, {}, aliases);
-      return { audit: stored, source: 'cache' };
-    }
+      // 3. Read the page. Unchanged text means the stored clauses still apply.
+      const { text, finalUrl } = await deps.scrapePolicyText(urls);
+      const policyKey = canonicalUrl(finalUrl);
+      const textHash = crypto.createHash('sha256').update(text).digest('hex');
+      const byPolicyKey = await deps.findAudit({ policyKey });
+      const matched = [byPolicyKey, stored, fallback].find(
+        (doc) => isCurrent(doc) && doc.textHash === textHash
+      );
+      const now = deps.now();
 
-    // 3. Read the page. Unchanged text means the stored clauses still apply.
-    const { text, finalUrl } = await scrapePolicyText(urls);
-    const policyKey = canonicalUrl(finalUrl);
-    const textHash = crypto.createHash('sha256').update(text).digest('hex');
-    stored = (await findAudit({ policyKey })) || stored;
-    const now = new Date();
+      if (matched) {
+        const allAliases = [...aliases, `url:${policyKey}`];
+        if (matched.policyKey === policyKey) {
+          await deps.saveAudit(policyKey, { checkedAt: now }, allAliases);
+          return { audit: { ...matched, checkedAt: now }, source: 'cache' };
+        }
 
-    if (isCurrent(stored) && stored.textHash === textHash) {
-      await saveAudit(policyKey, { checkedAt: now }, aliases);
-      return { audit: stored, source: 'cache' };
-    }
+        const carried = {
+          sourceUrl: finalUrl,
+          textHash: matched.textHash,
+          analysis: matched.analysis,
+          schemaVersion: matched.schemaVersion,
+          analyzedAt: matched.analyzedAt,
+          checkedAt: now,
+        };
+        await deps.saveAudit(policyKey, carried, allAliases);
+        return { audit: carried, source: 'cache' };
+      }
 
-    console.log(`🤖 Requesting clause extraction from Gemini (${text.length} chars)...`);
-    const audit = {
-      sourceUrl: finalUrl,
-      textHash,
-      analysis: await analyzeWithGemini(text),
-      schemaVersion: ANALYSIS_SCHEMA_VERSION,
-      analyzedAt: now,
-      checkedAt: now,
-    };
-    await saveAudit(policyKey, audit, aliases);
-    return { audit, source: 'live' };
-  } catch (err) {
-    // A refresh that fails shouldn't take away an audit we already have.
-    if (isCurrent(stored)) {
-      console.warn(`Refresh failed, serving stored audit: ${err.message}`);
-      return { audit: stored, source: 'cache' };
+      console.log(`🤖 Requesting clause extraction from Gemini (${text.length} chars)...`);
+      const audit = {
+        sourceUrl: finalUrl,
+        textHash,
+        analysis: await deps.analyzeWithGemini(text),
+        schemaVersion: ANALYSIS_SCHEMA_VERSION,
+        analyzedAt: now,
+        checkedAt: now,
+      };
+      await deps.saveAudit(policyKey, audit, [...aliases, `url:${policyKey}`]);
+      return { audit, source: 'live' };
+    } catch (err) {
+      // A refresh that fails shouldn't take away an audit we already have.
+      const usableFallback = [stored, fallback].find((doc) => isCurrent(doc));
+      if (usableFallback) {
+        console.warn(`Refresh failed, serving stored audit: ${err.message}`);
+        return { audit: usableFallback, source: 'cache' };
+      }
+      throw err;
     }
-    throw err;
   }
+
+  return {
+    getAudit(rawQuery) {
+      const input = parseInput(rawQuery);
+      const existing = inFlightScans.get(input.alias);
+      if (existing) return existing;
+
+      const task = run(input).finally(() => inFlightScans.delete(input.alias));
+      inFlightScans.set(input.alias, task);
+      return task;
+    },
+  };
+}
+
+const defaultAuditService = createAuditService();
+
+// Returns { audit, source }. `source` is 'cache' when the AI was not needed.
+function getAudit(rawQuery) {
+  return defaultAuditService.getAudit(rawQuery);
 }
 
 // 9. Gemini extraction schema.
@@ -680,7 +752,12 @@ function keepOnlyRealQuotes(analysis, text) {
 
   for (const key of FACT_KEYS) {
     const entry = analysis.facts[key];
-    entry.evidence = entry.present && isReal(entry.evidence) ? entry.evidence.trim().slice(0, 600) : '';
+    if (!entry.present) {
+      entry.severity = 'none';
+      entry.evidence = '';
+    } else {
+      entry.evidence = isReal(entry.evidence) ? entry.evidence.trim().slice(0, 600) : '';
+    }
   }
   analysis.effectiveDate = isReal(analysis.effectiveDate) ? analysis.effectiveDate.trim() : '';
   return analysis;
@@ -765,6 +842,21 @@ const scanLimiter = rateLimit({
 });
 
 // Main Privacy Policy Scan & Analysis Endpoint
+function formatAuditResponse(audit, source, preferences) {
+  const { facts } = audit.analysis;
+  return {
+    source,
+    data: {
+      ...audit.analysis,
+      sourceUrl: audit.sourceUrl,
+      textHash: audit.textHash,
+      analyzedAt: audit.analyzedAt,
+      privacyScore: computePersonalizedScore(facts, preferences),
+      violations: computeViolations(facts, preferences), // strings: older app builds rely on this
+    },
+  };
+}
+
 app.post('/api/analyze', scanLimiter, async (req, res) => {
   const { url, query, preferences } = req.body || {};
   const targetQuery = String(query || url || '').trim();
@@ -776,19 +868,7 @@ app.post('/api/analyze', scanLimiter, async (req, res) => {
   try {
     const { audit, source } = await getAudit(targetQuery);
     res.locals.fromCache = source === 'cache';
-    const { facts } = audit.analysis;
-
-    return res.json({
-      source,
-      data: {
-        ...audit.analysis,
-        sourceUrl: audit.sourceUrl,
-        textHash: audit.textHash,
-        analyzedAt: audit.analyzedAt,
-        privacyScore: computePersonalizedScore(facts, preferences),
-        violations: computeViolations(facts, preferences), // strings: older app builds rely on this
-      },
-    });
+    return res.json(formatAuditResponse(audit, source, preferences));
   } catch (error) {
     console.error('Error during scan:', error.message);
     const status = Number.isInteger(error.statusCode) ? error.statusCode : 500;
@@ -806,6 +886,7 @@ if (require.main === module) {
 
 module.exports = {
   app,
+  ANALYSIS_SCHEMA_VERSION,
   computePersonalizedScore,
   computeViolations,
   looksLikePolicy,
@@ -814,4 +895,7 @@ module.exports = {
   parseInput,
   keepOnlyRealQuotes,
   validateParsedAnalysis,
+  buildAuditUpdate,
+  createAuditService,
+  formatAuditResponse,
 };
