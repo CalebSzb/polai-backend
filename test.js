@@ -12,6 +12,10 @@ const {
   validateParsedAnalysis,
   buildAuditUpdate,
   createAuditService,
+  createAiAnalyzer,
+  parseGeminiModels,
+  getConfiguredFallbackProviders,
+  parseAnalysisJson,
   formatAuditResponse,
 } = require('./index');
 const { assertAllowedUrl, isPublicAddress } = require('./safeHttp');
@@ -368,4 +372,206 @@ test('stale alias record does not mask a fresh audit stored under store alias', 
   assert.equal(scrapeCalls, 0);
   assert.equal(res.audit.policyKey, 'fresh.example.com/privacy');
   assert.ok(store.docs.get('fresh.example.com/privacy').aliases.includes('name:demo'));
+});
+
+test('parseGeminiModels returns defaults or deduplicated GEMINI_MODELS list', () => {
+  const defaults = parseGeminiModels({});
+  assert.ok(defaults.length >= 2);
+  assert.equal(defaults[0], 'gemini-3.5-flash-lite');
+
+  const custom = parseGeminiModels({ GEMINI_MODELS: ' gemini-a , gemini-b, gemini-a , ' });
+  assert.deepEqual(custom, ['gemini-a', 'gemini-b']);
+});
+
+test('getConfiguredFallbackProviders detects free-tier and custom OpenAI-compatible env vars', () => {
+  assert.deepEqual(getConfiguredFallbackProviders({}), []);
+
+  const configured = getConfiguredFallbackProviders({
+    GROQ_API_KEY: 'gsk_test',
+    CEREBRAS_API_KEY: 'csk_test',
+    OPENROUTER_API_KEY: 'ork_test',
+    FALLBACK_AI_API_KEY: 'sk_test',
+    FALLBACK_AI_BASE_URL: 'https://custom.example.com/v1/',
+    FALLBACK_AI_MODEL: 'custom-model',
+    FALLBACK_AI_NAME: 'custom',
+  });
+
+  assert.deepEqual(
+    configured.map((p) => p.name),
+    ['custom', 'groq', 'cerebras', 'openrouter']
+  );
+  assert.equal(configured[0].baseUrl, 'https://custom.example.com/v1');
+  assert.equal(configured[1].baseUrl, 'https://api.groq.com/openai/v1');
+});
+
+test('parseAnalysisJson strips markdown fences and normalizes severity casing', () => {
+  const raw = '```json\n' + JSON.stringify({
+    appName: 'Demo',
+    effectiveDate: '2026-01-01',
+    summary: 'Summary',
+    facts: makeFacts({
+      sellsOrSharesData: { present: true, severity: 'HIGH', evidence: 'We sell data.' },
+    }),
+    rawRedFlags: ['Sells data', ''],
+  }) + '\n```';
+
+  const parsed = parseAnalysisJson(raw);
+  assert.equal(parsed.facts.sellsOrSharesData.severity, 'high');
+  assert.deepEqual(parsed.rawRedFlags, ['Sells data']);
+
+  assert.throws(() => parseAnalysisJson('not json'), /malformed/i);
+});
+
+test('createAiAnalyzer cascades across Gemini models on 503/429 and verifies quotes', async () => {
+  const calls = [];
+  const policyText = 'We share personal data with partners. Effective Date: May 1, 2026.';
+
+  const analyze = createAiAnalyzer({
+    getGeminiApiKey: () => 'gem-key',
+    getGeminiModels: () => ['gemini-primary', 'gemini-secondary'],
+    getFallbackProviders: () => [],
+    callGeminiModel: async ({ modelName }) => {
+      calls.push(modelName);
+      if (modelName === 'gemini-primary') {
+        const err = new Error('503 Service Unavailable: high demand');
+        err.status = 503;
+        throw err;
+      }
+      return {
+        appName: 'Demo',
+        effectiveDate: 'May 1, 2026',
+        summary: 'Shares data.',
+        facts: makeFacts({
+          sellsOrSharesData: {
+            present: true,
+            severity: 'high',
+            evidence: 'We share personal data with partners.',
+          },
+          tracksLocation: {
+            present: true,
+            severity: 'low',
+            evidence: 'Hallucinated quote not in policy.',
+          },
+        }),
+        rawRedFlags: ['Shares data'],
+      };
+    },
+  });
+
+  const result = await analyze(policyText);
+  assert.deepEqual(calls, ['gemini-primary', 'gemini-secondary']);
+  assert.equal(result.facts.sellsOrSharesData.evidence, 'We share personal data with partners.');
+  assert.equal(result.facts.tracksLocation.evidence, '');
+});
+
+test('createAiAnalyzer skips remaining Gemini models on auth error and uses secondary provider', async () => {
+  const calls = [];
+  const policyText = 'We track GPS location.';
+
+  const analyze = createAiAnalyzer({
+    getGeminiApiKey: () => 'bad-key',
+    getGeminiModels: () => ['gemini-1', 'gemini-2'],
+    getFallbackProviders: () => [
+      { id: 'openai-compat:groq:llama', name: 'groq', apiKey: 'gsk', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama' },
+    ],
+    callGeminiModel: async ({ modelName }) => {
+      calls.push(`gemini:${modelName}`);
+      const err = new Error('API key invalid');
+      err.status = 403;
+      throw err;
+    },
+    callOpenAiCompatibleProvider: async ({ provider }) => {
+      calls.push(provider.name);
+      return {
+        appName: 'Demo',
+        effectiveDate: '',
+        summary: 'Tracks location.',
+        facts: makeFacts({
+          tracksLocation: { present: true, severity: 'medium', evidence: 'We track GPS location.' },
+        }),
+        rawRedFlags: ['Tracks location'],
+      };
+    },
+  });
+
+  const result = await analyze(policyText);
+  assert.deepEqual(calls, ['gemini:gemini-1', 'groq']);
+  assert.equal(result.facts.tracksLocation.present, true);
+});
+
+test('createAiAnalyzer puts overloaded models in temporary cooldown and recovers after cooldownMs', async () => {
+  let now = 1000;
+  let primaryDown = true;
+  const calls = [];
+
+  const analyze = createAiAnalyzer({
+    getGeminiApiKey: () => 'gem-key',
+    getGeminiModels: () => ['gemini-primary', 'gemini-backup'],
+    getFallbackProviders: () => [],
+    cooldownMs: 60000,
+    nowMs: () => now,
+    callGeminiModel: async ({ modelName }) => {
+      calls.push(modelName);
+      if (modelName === 'gemini-primary' && primaryDown) {
+        const err = new Error('429 Too Many Requests');
+        err.status = 429;
+        throw err;
+      }
+      return {
+        appName: 'Demo',
+        effectiveDate: '',
+        summary: 'OK',
+        facts: makeFacts(),
+        rawRedFlags: [],
+      };
+    },
+  });
+
+  // First call: primary fails -> falls back to backup and puts primary on cooldown
+  await analyze('Policy text');
+  assert.deepEqual(calls, ['gemini-primary', 'gemini-backup']);
+
+  // Second call within cooldown: goes straight to healthy backup
+  calls.length = 0;
+  now += 10000;
+  await analyze('Policy text');
+  assert.deepEqual(calls, ['gemini-backup']);
+
+  // After cooldown expires and primary recovers: primary is tried first again
+  calls.length = 0;
+  primaryDown = false;
+  now += 60000;
+  await analyze('Policy text');
+  assert.deepEqual(calls, ['gemini-primary']);
+});
+
+test('createAiAnalyzer returns graceful 503 HttpError when all providers fail or budget expires', async () => {
+  let now = 0;
+  const analyze = createAiAnalyzer({
+    getGeminiApiKey: () => 'gem-key',
+    getGeminiModels: () => ['gemini-1', 'gemini-2'],
+    getFallbackProviders: () => [],
+    totalTimeoutMs: 1000,
+    nowMs: () => now,
+    callGeminiModel: async () => {
+      now += 600; // consumes budget after first attempt
+      const err = new Error('503 Service Unavailable');
+      err.status = 503;
+      throw err;
+    },
+  });
+
+  await assert.rejects(
+    () => analyze('Policy text'),
+    (err) => err.statusCode === 503 && /high demand/i.test(err.message)
+  );
+
+  const unconfigured = createAiAnalyzer({
+    getGeminiApiKey: () => '',
+    getFallbackProviders: () => [],
+  });
+  await assert.rejects(
+    () => unconfigured('Policy text'),
+    (err) => err.statusCode === 503 && /not configured/i.test(err.message)
+  );
 });

@@ -82,8 +82,72 @@ const AuditSchema = new mongoose.Schema({
 
 const Audit = mongoose.models.Audit || mongoose.model('Audit', AuditSchema);
 
-// 4. Initialize Gemini AI Client
+// 4. AI Provider Configuration & Fallback Cascade
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
+
+const DEFAULT_GEMINI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+];
+const AI_ATTEMPT_TIMEOUT_MS = Number(process.env.AI_ATTEMPT_TIMEOUT_MS) || 12000;
+const AI_TOTAL_TIMEOUT_MS = Number(process.env.AI_TOTAL_TIMEOUT_MS) || 28000;
+const AI_MODEL_COOLDOWN_MS = Number(process.env.AI_MODEL_COOLDOWN_MS) || 60000;
+const FALLBACK_AI_MAX_CHARS = Number(process.env.FALLBACK_AI_MAX_CHARS) || 45000;
+
+function parseGeminiModels(env = process.env) {
+  const raw = env.GEMINI_MODELS;
+  if (raw && raw.trim()) {
+    const models = raw.split(',').map((m) => m.trim()).filter(Boolean);
+    if (models.length > 0) return [...new Set(models)];
+  }
+  return [...DEFAULT_GEMINI_MODELS];
+}
+
+function getConfiguredFallbackProviders(env = process.env) {
+  const providers = [];
+  if (env.FALLBACK_AI_API_KEY) {
+    providers.push({
+      id: `openai-compat:${env.FALLBACK_AI_NAME || 'custom'}:${env.FALLBACK_AI_MODEL || 'gpt-4o-mini'}`,
+      name: env.FALLBACK_AI_NAME || 'fallback-ai',
+      apiKey: env.FALLBACK_AI_API_KEY,
+      baseUrl: (env.FALLBACK_AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+      model: env.FALLBACK_AI_MODEL || 'gpt-4o-mini',
+    });
+  }
+  if (env.GROQ_API_KEY) {
+    providers.push({
+      id: `openai-compat:groq:${env.GROQ_MODEL || 'llama-3.3-70b-versatile'}`,
+      name: 'groq',
+      apiKey: env.GROQ_API_KEY,
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+    });
+  }
+  if (env.CEREBRAS_API_KEY) {
+    providers.push({
+      id: `openai-compat:cerebras:${env.CEREBRAS_MODEL || 'llama-3.3-70b'}`,
+      name: 'cerebras',
+      apiKey: env.CEREBRAS_API_KEY,
+      baseUrl: 'https://api.cerebras.ai/v1',
+      model: env.CEREBRAS_MODEL || 'llama-3.3-70b',
+    });
+  }
+  if (env.OPENROUTER_API_KEY) {
+    providers.push({
+      id: `openai-compat:openrouter:${env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free'}`,
+      name: 'openrouter',
+      apiKey: env.OPENROUTER_API_KEY,
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free',
+      extraHeaders: {
+        'HTTP-Referer': 'https://polai.app',
+        'X-Title': 'PolAI Privacy Auditor',
+      },
+    });
+  }
+  return providers;
+}
 
 // 5. Fact keys, severity scale, and preference mapping
 // -----------------------------------------------------
@@ -582,7 +646,7 @@ function createAuditService(overrides = {}) {
         return { audit: carried, source: 'cache' };
       }
 
-      console.log(`🤖 Requesting clause extraction from Gemini (${text.length} chars)...`);
+      console.log(`🤖 Requesting clause extraction (${text.length} chars)...`);
       const audit = {
         sourceUrl: finalUrl,
         textHash,
@@ -677,24 +741,34 @@ function validateParsedAnalysis(parsed) {
   return true;
 }
 
-async function analyzeWithGemini(text) {
-  if (!process.env.GEMINI_API_KEY) {
-    throw new HttpError(503, 'AI analysis service is not configured.');
-  }
+function buildExtractionPrompt(text, { includeJsonShape = false } = {}) {
+  const jsonShapeNote = includeJsonShape
+    ? `
+    Required JSON shape:
+    {
+      "appName": "string",
+      "effectiveDate": "string (exact date from text or \\"\\")",
+      "summary": "string",
+      "facts": {
+        "sellsOrSharesData": { "present": boolean, "severity": "none|low|medium|high", "evidence": "string" },
+        "tracksLocation": { "present": boolean, "severity": "none|low|medium|high", "evidence": "string" },
+        "usesDataForAiTraining": { "present": boolean, "severity": "none|low|medium|high", "evidence": "string" },
+        "readsClipboard": { "present": boolean, "severity": "none|low|medium|high", "evidence": "string" },
+        "collectsBiometrics": { "present": boolean, "severity": "none|low|medium|high", "evidence": "string" },
+        "usesAdIdentifiers": { "present": boolean, "severity": "none|low|medium|high", "evidence": "string" },
+        "syncsContacts": { "present": boolean, "severity": "none|low|medium|high", "evidence": "string" },
+        "retainsDataIndefinitely": { "present": boolean, "severity": "none|low|medium|high", "evidence": "string" }
+      },
+      "rawRedFlags": ["string"]
+    }
+`
+    : '';
 
-  const model = genAI.getGenerativeModel({
-    model: 'gemini-3.5-flash-lite',
-    generationConfig: {
-      responseMimeType: 'application/json',
-      responseSchema: ANALYSIS_SCHEMA,
-    },
-  });
-
-  const prompt = `
+  return `
     You are extracting structured facts from a privacy policy. Read the text below and
     return ONLY a JSON object matching the required schema exactly — no markdown, no
     commentary, no extra fields, and no overall score (that is computed separately).
-
+${jsonShapeNote}
     For EACH fact in "facts", set:
     - "present": true only if the policy text actually states or clearly implies this
       practice. If it's not mentioned, set present to false rather than guessing true.
@@ -719,22 +793,202 @@ async function analyzeWithGemini(text) {
     Privacy Policy Text:
     ${text}
   `;
+}
 
-  const result = await model.generateContent(prompt);
-  const responseText = result.response.text();
+function parseAnalysisJson(rawText) {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
 
   let parsed;
   try {
-    parsed = JSON.parse(responseText);
-  } catch (err) {
-    throw new Error('Gemini returned a non-JSON or malformed response.');
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new Error('AI returned a non-JSON or malformed response.');
+  }
+
+  if (parsed && typeof parsed === 'object' && parsed.facts && typeof parsed.facts === 'object') {
+    for (const key of FACT_KEYS) {
+      const entry = parsed.facts[key];
+      if (entry && typeof entry.severity === 'string') {
+        entry.severity = entry.severity.trim().toLowerCase();
+      }
+    }
+    if (Array.isArray(parsed.rawRedFlags)) {
+      parsed.rawRedFlags = parsed.rawRedFlags.filter((f) => typeof f === 'string' && f.trim());
+    }
   }
 
   if (!validateParsedAnalysis(parsed)) {
-    throw new Error('Gemini response did not match the expected extraction schema.');
+    throw new Error('AI response did not match the expected extraction schema.');
   }
 
-  return keepOnlyRealQuotes(parsed, text);
+  return parsed;
+}
+
+function getAiErrorStatus(err) {
+  return err?.statusCode || err?.status || err?.response?.status || null;
+}
+
+function isAiAuthError(err) {
+  const status = getAiErrorStatus(err);
+  if (status === 401 || status === 403) return true;
+  return status === 400 && /api[_ ]?key/i.test(err?.message || '');
+}
+
+function shouldCooldownTarget(err) {
+  const status = getAiErrorStatus(err);
+  if (status === 429 || status === 503 || status === 502 || status === 504 || status === 404) {
+    return true;
+  }
+  const msg = String(err?.message || '');
+  return err?.name === 'AbortError' || err?.code === 'ECONNABORTED' || /timeout|timed out|high demand|overloaded|quota/i.test(msg);
+}
+
+async function callGeminiModel({ modelName, prompt, timeoutMs }) {
+  const model = genAI.getGenerativeModel({
+    model: modelName,
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: ANALYSIS_SCHEMA,
+    },
+  });
+  const result = await model.generateContent(prompt, { timeout: timeoutMs });
+  return parseAnalysisJson(result.response.text());
+}
+
+async function callOpenAiCompatibleProvider({ provider, prompt, timeoutMs }) {
+  const { data } = await axios.post(
+    `${provider.baseUrl}/chat/completions`,
+    {
+      model: provider.model,
+      temperature: 0.1,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: 'You extract structured privacy policy facts and respond strictly with valid JSON.',
+        },
+        { role: 'user', content: prompt },
+      ],
+    },
+    {
+      timeout: timeoutMs,
+      headers: {
+        Authorization: `Bearer ${provider.apiKey}`,
+        'Content-Type': 'application/json',
+        ...(provider.extraHeaders || {}),
+      },
+    }
+  );
+  const content = data?.choices?.[0]?.message?.content;
+  return parseAnalysisJson(content);
+}
+
+function createAiAnalyzer(overrides = {}) {
+  const cooldowns = new Map();
+  const deps = {
+    getGeminiApiKey: () => process.env.GEMINI_API_KEY || '',
+    getGeminiModels: () => parseGeminiModels(),
+    getFallbackProviders: () => getConfiguredFallbackProviders(),
+    callGeminiModel,
+    callOpenAiCompatibleProvider,
+    attemptTimeoutMs: AI_ATTEMPT_TIMEOUT_MS,
+    totalTimeoutMs: AI_TOTAL_TIMEOUT_MS,
+    cooldownMs: AI_MODEL_COOLDOWN_MS,
+    fallbackMaxChars: FALLBACK_AI_MAX_CHARS,
+    nowMs: () => Date.now(),
+    ...overrides,
+  };
+
+  return async function analyzePolicy(text) {
+    const targets = [];
+    if (deps.getGeminiApiKey()) {
+      for (const modelName of deps.getGeminiModels()) {
+        targets.push({
+          id: `gemini:${modelName}`,
+          group: 'gemini',
+          label: `Gemini (${modelName})`,
+          run: (timeoutMs) =>
+            deps.callGeminiModel({
+              modelName,
+              prompt: buildExtractionPrompt(text),
+              timeoutMs,
+            }),
+        });
+      }
+    }
+
+    for (const provider of deps.getFallbackProviders()) {
+      const clippedText = text.slice(0, deps.fallbackMaxChars);
+      targets.push({
+        id: provider.id,
+        group: provider.name,
+        label: `${provider.name} (${provider.model})`,
+        run: (timeoutMs) =>
+          deps.callOpenAiCompatibleProvider({
+            provider,
+            prompt: buildExtractionPrompt(clippedText, { includeJsonShape: true }),
+            timeoutMs,
+          }),
+      });
+    }
+
+    if (targets.length === 0) {
+      throw new HttpError(503, 'AI analysis service is not configured.');
+    }
+
+    // Try healthy targets first, then fall back to targets currently in cooldown.
+    const startMs = deps.nowMs();
+    const healthy = [];
+    const cooling = [];
+    for (const target of targets) {
+      const until = cooldowns.get(target.id) || 0;
+      if (until > startMs) {
+        cooling.push(target);
+      } else {
+        healthy.push(target);
+      }
+    }
+    const orderedTargets = [...healthy, ...cooling];
+    const deadline = startMs + deps.totalTimeoutMs;
+    const failedGroups = new Set();
+
+    for (const target of orderedTargets) {
+      if (failedGroups.has(target.group)) continue;
+
+      const remainingMs = deadline - deps.nowMs();
+      if (remainingMs < 500) break;
+
+      const timeoutMs = Math.min(deps.attemptTimeoutMs, remainingMs);
+      try {
+        const parsed = await target.run(timeoutMs);
+        cooldowns.delete(target.id);
+        console.log(`✅ Extracted clauses via ${target.label}`);
+        return keepOnlyRealQuotes(parsed, text);
+      } catch (err) {
+        console.warn(`AI attempt failed for ${target.label}: ${err.message}`);
+        if (isAiAuthError(err)) {
+          failedGroups.add(target.group);
+        } else if (shouldCooldownTarget(err)) {
+          cooldowns.set(target.id, deps.nowMs() + deps.cooldownMs);
+        }
+      }
+    }
+
+    throw new HttpError(
+      503,
+      'Our AI analysis service is experiencing high demand right now. Please try again in a moment.'
+    );
+  };
+}
+
+const defaultAiAnalyzer = createAiAnalyzer();
+
+function analyzeWithGemini(text) {
+  return defaultAiAnalyzer(text);
 }
 
 // Never show a "quote" the model made up: it must really appear in the policy.
@@ -756,10 +1010,10 @@ function keepOnlyRealQuotes(analysis, text) {
       entry.severity = 'none';
       entry.evidence = '';
     } else {
-      entry.evidence = isReal(entry.evidence) ? entry.evidence.trim().slice(0, 600) : '';
+      entry.evidence = isReal(entry.evidence) ? String(entry.evidence).trim().slice(0, 600) : '';
     }
   }
-  analysis.effectiveDate = isReal(analysis.effectiveDate) ? analysis.effectiveDate.trim() : '';
+  analysis.effectiveDate = isReal(analysis.effectiveDate) ? String(analysis.effectiveDate).trim() : '';
   return analysis;
 }
 
@@ -771,7 +1025,15 @@ app.get('/', (req, res) => {
 
 // Quick diagnosis: which dependencies are configured/connected (no secrets)
 app.get('/health', (req, res) => {
-  res.json({ database: dbReady(), geminiKeySet: Boolean(process.env.GEMINI_API_KEY) });
+  res.json({
+    database: dbReady(),
+    geminiKeySet: Boolean(process.env.GEMINI_API_KEY),
+    geminiModels: process.env.GEMINI_API_KEY ? parseGeminiModels() : [],
+    fallbackProviders: getConfiguredFallbackProviders().map((p) => ({
+      name: p.name,
+      model: p.model,
+    })),
+  });
 });
 
 // Live App Search Endpoint (iTunes primary, Google Play fallback for Android-only apps)
@@ -872,6 +1134,9 @@ app.post('/api/analyze', scanLimiter, async (req, res) => {
   } catch (error) {
     console.error('Error during scan:', error.message);
     const status = Number.isInteger(error.statusCode) ? error.statusCode : 500;
+    if (status === 503) {
+      res.set('Retry-After', '30');
+    }
     return res.status(status).json({ error: error.message || 'An error occurred during analysis.' });
   }
 });
@@ -897,5 +1162,9 @@ module.exports = {
   validateParsedAnalysis,
   buildAuditUpdate,
   createAuditService,
+  createAiAnalyzer,
+  parseGeminiModels,
+  getConfiguredFallbackProviders,
+  parseAnalysisJson,
   formatAuditResponse,
 };
