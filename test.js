@@ -376,8 +376,7 @@ test('stale alias record does not mask a fresh audit stored under store alias', 
 
 test('parseGeminiModels returns defaults or deduplicated GEMINI_MODELS list', () => {
   const defaults = parseGeminiModels({});
-  assert.ok(defaults.length >= 2);
-  assert.equal(defaults[0], 'gemini-3.5-flash-lite');
+  assert.deepEqual(defaults, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
 
   const custom = parseGeminiModels({ GEMINI_MODELS: ' gemini-a , gemini-b, gemini-a , ' });
   assert.deepEqual(custom, ['gemini-a', 'gemini-b']);
